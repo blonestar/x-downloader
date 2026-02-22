@@ -1,0 +1,609 @@
+"use strict";
+
+const BUTTON_CLASS = "xvd-download-btn";
+const HOST_CLASS = "xvd-video-host";
+const MENU_CLASS = "xvd-variant-menu";
+const MENU_ITEM_CLASS = "xvd-variant-item";
+const BOUND_ATTR = "data-xvd-bound";
+const STATUS_RESET_MS = 1400;
+const VARIANT_CACHE_TTL_MS = 15000;
+const MAX_PLAYLIST_HINTS = 100;
+const MAX_MUTATION_SCAN_NODES = 40;
+const TWEET_ID_RE = /\/status\/(\d+)/i;
+const MEDIA_ID_RE =
+  /(?:ext_tw_video_thumb|amplify_video_thumb|ext_tw_video|amplify_video)\/(\d+)\//i;
+
+let scanScheduled = false;
+let networkSnifferInjected = false;
+const pendingScanRoots = new Set();
+const playlistHintSeenAt = new Map();
+
+start();
+
+function start() {
+  installNetworkSniffer();
+  window.addEventListener("message", onNetworkHintMessage, false);
+
+  scheduleScan(document);
+
+  const observer = new MutationObserver((mutations) => {
+    let scannedNodes = 0;
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (!(node instanceof Element)) {
+          continue;
+        }
+        scannedNodes += 1;
+        if (scannedNodes > MAX_MUTATION_SCAN_NODES) {
+          scheduleScan(document);
+          return;
+        }
+        scheduleScan(node);
+      }
+    }
+  });
+
+  observer.observe(document.documentElement, {
+    childList: true,
+    subtree: true
+  });
+
+  // X is an SPA and changes routes without full page reload.
+  const originalPushState = history.pushState;
+  history.pushState = function pushStateWrapped(...args) {
+    const result = originalPushState.apply(this, args);
+    scheduleScan(document);
+    closeAllMenus();
+    return result;
+  };
+
+  const originalReplaceState = history.replaceState;
+  history.replaceState = function replaceStateWrapped(...args) {
+    const result = originalReplaceState.apply(this, args);
+    scheduleScan(document);
+    closeAllMenus();
+    return result;
+  };
+
+  window.addEventListener("popstate", () => {
+    scheduleScan(document);
+    closeAllMenus();
+  }, { passive: true });
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        closeAllMenus();
+        return;
+      }
+      if (target.closest(`.${MENU_CLASS}`) || target.closest(`.${BUTTON_CLASS}`)) {
+        return;
+      }
+      closeAllMenus();
+    },
+    true
+  );
+}
+
+function scheduleScan(root = document) {
+  const normalizedRoot =
+    root instanceof Document || root instanceof Element ? root : document;
+  pendingScanRoots.add(normalizedRoot);
+
+  if (scanScheduled) {
+    return;
+  }
+
+  scanScheduled = true;
+  requestAnimationFrame(() => {
+    scanScheduled = false;
+    flushPendingScans();
+  });
+}
+
+function flushPendingScans() {
+  if (!pendingScanRoots.size) {
+    return;
+  }
+
+  const roots = Array.from(pendingScanRoots);
+  pendingScanRoots.clear();
+
+  const processedPlayers = new Set();
+  for (const root of roots) {
+    attachButtonsInRoot(root, processedPlayers);
+  }
+}
+
+function attachButtonsInRoot(root, processedPlayers) {
+  const players = findVideoPlayersInRoot(root);
+  for (const player of players) {
+    if (processedPlayers.has(player)) {
+      continue;
+    }
+    processedPlayers.add(player);
+
+    if (player.getAttribute(BOUND_ATTR) === "1") {
+      continue;
+    }
+    player.setAttribute(BOUND_ATTR, "1");
+    mountButton(player);
+  }
+}
+
+function findVideoPlayersInRoot(root) {
+  const selectors = [
+    "article div[data-testid='videoPlayer']",
+    "[role='dialog'] div[data-testid='videoPlayer']",
+    "article video",
+    "[role='dialog'] video"
+  ];
+
+  const players = new Set();
+
+  if (!(root instanceof Document) && !(root instanceof Element)) {
+    return players;
+  }
+
+  for (const selector of selectors) {
+    if (root instanceof Element && root.matches(selector)) {
+      players.add(
+        root.tagName === "VIDEO"
+          ? root.closest("div[data-testid='videoPlayer']") || root.parentElement
+          : root
+      );
+    }
+
+    const nodes =
+      root instanceof Document ? root.querySelectorAll(selector) : root.querySelectorAll(selector);
+    for (const node of nodes) {
+      const player =
+        node.tagName === "VIDEO"
+          ? node.closest("div[data-testid='videoPlayer']") || node.parentElement
+          : node;
+
+      if (player) {
+        players.add(player);
+      }
+    }
+  }
+  return players;
+}
+
+function mountButton(player) {
+  if (player.querySelector(`.${BUTTON_CLASS}`)) {
+    return;
+  }
+
+  player.classList.add(HOST_CLASS);
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = BUTTON_CLASS;
+  button.setAttribute("aria-label", "Download video");
+  button.title = "Download video";
+  button.appendChild(createDownloadIcon());
+
+  const menu = document.createElement("div");
+  menu.className = MENU_CLASS;
+  menu.setAttribute("role", "menu");
+  menu.addEventListener("click", (event) => {
+    event.stopPropagation();
+  });
+
+  const state = {
+    cacheKey: "",
+    variants: [],
+    fetchedAt: 0
+  };
+
+  button.addEventListener("click", async (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+
+    if (button.dataset.busy === "1") {
+      return;
+    }
+
+    const context = resolveContextForPlayer(player);
+    if (!context.tweetId && !context.mediaId) {
+      setButtonStatus(button, "error", "Cannot read tweet/video ID.");
+      return;
+    }
+
+    closeAllMenus(menu);
+
+    if (menu.classList.contains("xvd-open")) {
+      closeMenu(button, menu);
+      return;
+    }
+
+    button.dataset.busy = "1";
+    button.classList.add("xvd-busy");
+
+    try {
+      let variants = await getVariantsForContext(context, state);
+
+      if (!variants.length) {
+        await warmupVideoPlayer(player);
+        state.fetchedAt = 0;
+        variants = await getVariantsForContext(context, state);
+      }
+
+      if (!variants.length) {
+        throw new Error("No variants found. Play the video briefly and try again.");
+      }
+
+      if (variants.length > 1) {
+        renderVariantMenu(
+          menu,
+          variants,
+          async (selectedVariant) => {
+            closeMenu(button, menu);
+            await triggerDownload(button, context, selectedVariant);
+          }
+        );
+        openMenu(button, menu);
+      } else {
+        const selectedVariant = variants.length === 1 ? variants[0] : null;
+        await triggerDownload(button, context, selectedVariant);
+      }
+    } catch (error) {
+      const message =
+        typeof error === "string"
+          ? error
+          : error &&
+              typeof error === "object" &&
+              "message" in error &&
+              typeof error.message === "string"
+            ? error.message
+            : String(error || "Cannot read available resolutions.");
+      setButtonStatus(button, "error", message);
+    } finally {
+      button.dataset.busy = "0";
+      button.classList.remove("xvd-busy");
+    }
+  });
+
+  player.appendChild(button);
+  player.appendChild(menu);
+}
+
+async function getVariantsForContext(context, state) {
+  context.playlistHints = collectPlaylistHints(context.mediaId);
+  const key = `${context.tweetId}|${context.mediaId}`;
+  const now = Date.now();
+  if (
+    state.cacheKey === key &&
+    now - state.fetchedAt < VARIANT_CACHE_TTL_MS &&
+    Array.isArray(state.variants)
+  ) {
+    return state.variants;
+  }
+
+  const response = await chrome.runtime.sendMessage({
+    action: "xvd_get_variants",
+    tweetId: context.tweetId,
+    mediaId: context.mediaId,
+    playlistHints: context.playlistHints
+  });
+
+  if (!response || !response.ok) {
+    throw new Error(response && response.error ? response.error : "No variants found.");
+  }
+
+  const variants = Array.isArray(response.variants) ? response.variants : [];
+  state.cacheKey = key;
+  state.variants = variants;
+  state.fetchedAt = now;
+  return variants;
+}
+
+async function triggerDownload(button, context, selectedVariant) {
+  button.dataset.busy = "1";
+  button.classList.add("xvd-busy");
+
+  try {
+    context.playlistHints = collectPlaylistHints(context.mediaId);
+    const response = await chrome.runtime.sendMessage({
+      action: "xvd_download_video",
+      tweetId: context.tweetId,
+      mediaId: context.mediaId,
+      selectedVariant,
+      playlistHints: context.playlistHints
+    });
+
+    if (response && response.ok) {
+      setButtonStatus(button, "success", "Download started.");
+    } else {
+      setButtonStatus(
+        button,
+        "error",
+        response && response.error ? response.error : "Download failed."
+      );
+    }
+  } catch (_error) {
+    setButtonStatus(button, "error", "Extension communication error.");
+  } finally {
+    button.dataset.busy = "0";
+    button.classList.remove("xvd-busy");
+  }
+}
+
+function resolveContextForPlayer(player) {
+  const context = player.closest("article") || player.closest("[role='dialog']") || player;
+  const mediaId = extractMediaId(context);
+  return {
+    tweetId: extractTweetId(context),
+    mediaId,
+    playlistHints: collectPlaylistHints(mediaId)
+  };
+}
+
+function renderVariantMenu(menu, variants, onSelect) {
+  menu.textContent = "";
+  for (const variant of variants) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = MENU_ITEM_CLASS;
+    item.setAttribute("role", "menuitem");
+
+    const label =
+      variant && typeof variant.label === "string" && variant.label.trim()
+        ? variant.label.trim()
+        : "Default";
+    item.textContent = label;
+
+    item.addEventListener("click", async (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      await onSelect(variant);
+    });
+
+    menu.appendChild(item);
+  }
+}
+
+function openMenu(button, menu) {
+  menu.classList.add("xvd-open");
+  button.classList.add("xvd-menu-open");
+}
+
+function closeMenu(button, menu) {
+  menu.classList.remove("xvd-open");
+  button.classList.remove("xvd-menu-open");
+}
+
+function closeAllMenus(exceptMenu = null) {
+  for (const menu of document.querySelectorAll(`.${MENU_CLASS}.xvd-open`)) {
+    if (exceptMenu && menu === exceptMenu) {
+      continue;
+    }
+    menu.classList.remove("xvd-open");
+  }
+  for (const button of document.querySelectorAll(`.${BUTTON_CLASS}.xvd-menu-open`)) {
+    button.classList.remove("xvd-menu-open");
+  }
+}
+
+async function warmupVideoPlayer(player) {
+  const video = player.querySelector("video");
+  if (!(video instanceof HTMLVideoElement)) {
+    return;
+  }
+
+  const wasPaused = video.paused;
+  const originalMuted = video.muted;
+
+  // In most cases this gesture-play is enough for X to fetch m3u8 variants.
+  try {
+    video.muted = true;
+    await video.play();
+  } catch (_error) {
+    // If play does not start immediately, simulate a player click and retry.
+    try {
+      player.dispatchEvent(
+        new MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          composed: true
+        })
+      );
+      await sleep(180);
+      await video.play();
+    } catch (_retryError) {
+      // Ignore: autoplay/policy blocks are expected.
+    }
+  } finally {
+    await sleep(1000);
+    if (wasPaused) {
+      video.pause();
+    }
+    video.muted = originalMuted;
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+function collectPlaylistHints(mediaId) {
+  const hints = [];
+  const ordered = Array.from(playlistHintSeenAt.entries()).sort(
+    (a, b) => b[1] - a[1]
+  );
+
+  for (const [url] of ordered) {
+    if (mediaId && !url.includes(mediaId)) {
+      continue;
+    }
+    hints.push(url);
+    if (hints.length >= 25) {
+      break;
+    }
+  }
+
+  return hints;
+}
+
+function onNetworkHintMessage(event) {
+  if (event.source !== window) {
+    return;
+  }
+  const data = event.data;
+  if (!data || data.__xvd !== "network_hint" || typeof data.url !== "string") {
+    return;
+  }
+  const url = data.url;
+  if (!url.includes("video.twimg.com") || !url.includes(".m3u8")) {
+    return;
+  }
+
+  playlistHintSeenAt.set(url, Date.now());
+  trimPlaylistHintMap();
+}
+
+function trimPlaylistHintMap() {
+  if (playlistHintSeenAt.size <= MAX_PLAYLIST_HINTS) {
+    return;
+  }
+  const ordered = Array.from(playlistHintSeenAt.entries()).sort(
+    (a, b) => a[1] - b[1]
+  );
+  for (let i = 0; i < ordered.length - MAX_PLAYLIST_HINTS; i += 1) {
+    playlistHintSeenAt.delete(ordered[i][0]);
+  }
+}
+
+function installNetworkSniffer() {
+  if (networkSnifferInjected) {
+    return;
+  }
+  networkSnifferInjected = true;
+
+  const script = document.createElement("script");
+  script.src = chrome.runtime.getURL("page-sniffer.js");
+  script.async = false;
+  script.onload = () => {
+    script.remove();
+  };
+  script.onerror = () => {
+    script.remove();
+  };
+  const container = document.documentElement || document.head || document.body;
+  if (!container) {
+    return;
+  }
+  container.appendChild(script);
+}
+
+function createDownloadIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+
+  const stem = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  stem.setAttribute("d", "M12 4v10");
+  stem.setAttribute("stroke", "currentColor");
+  stem.setAttribute("stroke-width", "2");
+  stem.setAttribute("stroke-linecap", "round");
+  stem.setAttribute("fill", "none");
+
+  const arrow = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  arrow.setAttribute("d", "m7.5 11.5 4.5 4.5 4.5-4.5");
+  arrow.setAttribute("stroke", "currentColor");
+  arrow.setAttribute("stroke-width", "2");
+  arrow.setAttribute("stroke-linecap", "round");
+  arrow.setAttribute("stroke-linejoin", "round");
+  arrow.setAttribute("fill", "none");
+
+  const base = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  base.setAttribute("d", "M5 20h14");
+  base.setAttribute("stroke", "currentColor");
+  base.setAttribute("stroke-width", "2");
+  base.setAttribute("stroke-linecap", "round");
+  base.setAttribute("fill", "none");
+
+  svg.appendChild(stem);
+  svg.appendChild(arrow);
+  svg.appendChild(base);
+  return svg;
+}
+
+function setButtonStatus(button, status, title) {
+  button.classList.remove("xvd-success", "xvd-error");
+  if (status === "success") {
+    button.classList.add("xvd-success");
+  } else if (status === "error") {
+    button.classList.add("xvd-error");
+  }
+
+  button.title = title;
+
+  window.setTimeout(() => {
+    button.classList.remove("xvd-success", "xvd-error");
+    button.title = "Download video";
+  }, STATUS_RESET_MS);
+}
+
+function extractTweetId(scope) {
+  const fromScope = readTweetIdFromLinks(scope);
+  if (fromScope) {
+    return fromScope;
+  }
+
+  const article = scope ? scope.closest("article") : null;
+  const fromArticle = readTweetIdFromLinks(article);
+  if (fromArticle) {
+    return fromArticle;
+  }
+
+  const pathMatch = window.location.pathname.match(TWEET_ID_RE);
+  return pathMatch ? pathMatch[1] : "";
+}
+
+function readTweetIdFromLinks(scope) {
+  if (!scope) {
+    return "";
+  }
+  for (const link of scope.querySelectorAll("a[href*='/status/']")) {
+    const match = link.getAttribute("href")?.match(TWEET_ID_RE);
+    if (match) {
+      return match[1];
+    }
+  }
+  return "";
+}
+
+function extractMediaId(scope) {
+  if (!scope) {
+    return "";
+  }
+
+  const urls = [];
+  for (const node of scope.querySelectorAll("video, img, source")) {
+    const src = node.getAttribute("src");
+    const poster = node.getAttribute("poster");
+    if (src) {
+      urls.push(src);
+    }
+    if (poster) {
+      urls.push(poster);
+    }
+  }
+
+  for (const url of urls) {
+    const match = String(url).match(MEDIA_ID_RE);
+    if (match) {
+      return match[1];
+    }
+  }
+
+  return "";
+}

@@ -1,0 +1,109 @@
+.xvd-video-host {
+  position: relative !important;
+}
+
+.xvd-download-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 21px;
+  height: 21px;
+  min-width: 21px;
+  min-height: 21px;
+  max-width: 21px;
+  max-height: 21px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 20, 25, 0.74);
+  color: #ffffff;
+  opacity: 0.2;
+  cursor: pointer;
+  z-index: 2147483647;
+  backdrop-filter: blur(3px);
+  transition: background-color 120ms ease, transform 120ms ease, opacity 120ms ease;
+}
+
+.xvd-video-host:hover .xvd-download-btn,
+.xvd-download-btn:hover,
+.xvd-download-btn:focus-visible {
+  opacity: 1;
+}
+
+.xvd-download-btn:hover {
+  background: rgba(29, 155, 240, 0.95);
+  transform: scale(1.06);
+}
+
+.xvd-download-btn:active {
+  transform: scale(0.96);
+}
+
+.xvd-download-btn svg {
+  width: 11.2px;
+  height: 11.2px;
+  pointer-events: none;
+}
+
+.xvd-download-btn.xvd-busy {
+  opacity: 1;
+  cursor: progress;
+}
+
+.xvd-download-btn.xvd-success {
+  background: rgba(0, 186, 124, 0.95);
+  opacity: 1;
+}
+
+.xvd-download-btn.xvd-error {
+  background: rgba(244, 33, 46, 0.95);
+  opacity: 1;
+}
+
+.xvd-download-btn.xvd-menu-open {
+  background: rgba(29, 155, 240, 0.95);
+  opacity: 1;
+}
+
+.xvd-variant-menu {
+  position: absolute;
+  top: 35px;
+  right: 8px;
+  min-width: 132px;
+  max-width: 180px;
+  display: none;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+  background: rgba(15, 20, 25, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(6px);
+  z-index: 2147483647;
+}
+
+.xvd-variant-menu.xvd-open {
+  display: flex;
+}
+
+.xvd-variant-item {
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: transparent;
+  color: #ffffff;
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.xvd-variant-item:last-child {
+  border-bottom: 0;
+}
+
+.xvd-variant-item:hover {
+  background: rgba(29, 155, 240, 0.34);
+}
