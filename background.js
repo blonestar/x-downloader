@@ -2,8 +2,10 @@
 
 const MP4_RE = /\.mp4(?:\?|$)/i;
 const M3U8_RE = /\.m3u8(?:\?|$)/i;
-const MEDIA_ID_RE =
+const NUMERIC_MEDIA_ID_RE =
   /https:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/(\d+)\//i;
+const TWEET_VIDEO_MEDIA_ID_RE =
+  /https:\/\/video\.twimg\.com\/tweet_video\/([a-z0-9_-]+)\.mp4(?:\?|$)/i;
 const RESOLUTION_RE = /\/(\d+)x(\d+)\//;
 const SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result";
 
@@ -13,12 +15,20 @@ const FETCH_TIMEOUT_MS = 9000;
 const HLS_PART_TIMEOUT_MS = 12000;
 const PROBE_RANGE_END = 65535;
 const MIN_PROGRESSIVE_BYTES = 24 * 1024;
-const MAX_HLS_ASSEMBLY_BYTES = 20 * 1024 * 1024;
+const MIN_TWEET_GIF_BYTES = 1024;
+const MAX_HLS_ASSEMBLY_BYTES = 160 * 1024 * 1024;
 const HLS_SEGMENT_LIMIT = 600;
 const MAX_OBSERVED_MEDIA_ENTRIES = 140;
 const OBSERVED_MEDIA_ENTRY_TTL_MS = 30 * 60 * 1000;
 const VARIANT_CACHE_TTL_MS = 12000;
 const MAX_VARIANT_CACHE_ENTRIES = 120;
+const HLS_SIZE_ESTIMATE_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_HLS_SIZE_ESTIMATE_CACHE_ENTRIES = 180;
+const HLS_ESTIMATE_SAMPLE_SEGMENTS = 4;
+const HLS_ESTIMATE_URL_PROBE_TIMEOUT_MS = 7000;
+const MP4_AUDIO_PROBE_CACHE_TTL_MS = 10 * 60 * 1000;
+const MAX_MP4_AUDIO_PROBE_CACHE_ENTRIES = 240;
+const MP4_AUDIO_PROBE_RANGE_SIZE = 512 * 1024;
 
 const BAD_MP4_PATH_RE = /\/pl\/|\.m4s(?:\?|$)|container=fmp4/i;
 const INIT_SEGMENT_PATH_RE = /\/(?:aud|vid)\/[^/]+\/0\/0\//i;
@@ -29,6 +39,10 @@ const CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
 const observedMedia = new Map();
 // key(tweetId|mediaId) -> { ts: number, variants: Array }
 const variantCache = new Map();
+// cacheKey -> { ts: number, bytes: number }
+const hlsSizeEstimateCache = new Map();
+// mp4Url -> { ts: number, hasAudio: boolean }
+const mp4AudioProbeCache = new Map();
 
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
@@ -45,54 +59,96 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   (async () => {
     try {
       if (message.action === "xvd_get_variants") {
-        const tweetId = sanitizeNumericId(message.tweetId);
-        const mediaId = sanitizeNumericId(message.mediaId);
+        const tweetId = sanitizeTweetId(message.tweetId);
+        const mediaId = sanitizeMediaId(message.mediaId);
+        const forceRefresh = Boolean(message.forceRefresh);
+        const mediaHints = sanitizeMediaHints(message.mediaHints);
+        const effectiveMediaId = deriveEffectiveMediaId(mediaId, mediaHints);
         const playlistHints = sanitizePlaylistHints(message.playlistHints);
-        rememberPlaylistHints(playlistHints, mediaId || tweetId);
-        if (playlistHints.length) {
-          invalidateVariantCache(tweetId, mediaId);
+        rememberMediaHints(mediaHints, effectiveMediaId || tweetId);
+        rememberPlaylistHints(playlistHints, effectiveMediaId || tweetId);
+        if (forceRefresh || playlistHints.length || mediaHints.length) {
+          invalidateVariantCache(tweetId, effectiveMediaId);
         }
-        const variants = await collectDownloadVariantsCached(tweetId, mediaId);
+        const variants = await collectDownloadVariantsCached(tweetId, effectiveMediaId);
         sendResponse({ ok: true, variants });
         return;
       }
 
       if (message.action === "xvd_download_video") {
-        const tweetId = sanitizeNumericId(message.tweetId);
-        const mediaId = sanitizeNumericId(message.mediaId);
+        const tweetId = sanitizeTweetId(message.tweetId);
+        const mediaId = sanitizeMediaId(message.mediaId);
+        const mediaHints = sanitizeMediaHints(message.mediaHints);
+        const effectiveMediaId = deriveEffectiveMediaId(mediaId, mediaHints);
         const playlistHints = sanitizePlaylistHints(message.playlistHints);
-        rememberPlaylistHints(playlistHints, mediaId || tweetId);
-        const selectedVariant = sanitizeVariant(message.selectedVariant);
+        rememberMediaHints(mediaHints, effectiveMediaId || tweetId);
+        rememberPlaylistHints(playlistHints, effectiveMediaId || tweetId);
+        let selectedVariant = sanitizeVariant(message.selectedVariant);
+        let retrySelectedVariant = selectedVariant;
+        let selectedVariantFailed = false;
         let result = null;
 
-        if (selectedVariant) {
+        if (
+          selectedVariant &&
+          selectedVariant.kind === "hls" &&
+          selectedVariant.requiresAudioMux
+        ) {
+          const freshVariants = await collectDownloadVariantsCached(
+            tweetId,
+            effectiveMediaId
+          );
+          const preferredWithAudio = pickAudioIncludedVariant(freshVariants);
+          if (preferredWithAudio) {
+            selectedVariant = preferredWithAudio;
+            retrySelectedVariant = preferredWithAudio;
+          }
+        }
+
+        const deferSelectedDownload =
+          selectedVariant && selectedVariant.kind === "mp4";
+
+        if (selectedVariant && !deferSelectedDownload) {
           try {
-            const selectedFilename = buildFilename(tweetId || mediaId, selectedVariant);
+            const selectedFilename = buildFilename(
+              tweetId || effectiveMediaId,
+              selectedVariant
+            );
             result = await downloadOneVariant(selectedVariant, selectedFilename);
           } catch (_error) {
+            selectedVariantFailed = true;
+            retrySelectedVariant = null;
             // Fallback to freshly resolved variants if selected variant is stale.
           }
         }
 
         if (!result) {
-          if (playlistHints.length) {
-            invalidateVariantCache(tweetId, mediaId);
+          if (selectedVariantFailed || playlistHints.length || mediaHints.length) {
+            invalidateVariantCache(tweetId, effectiveMediaId);
           }
-          const variants = await collectDownloadVariantsCached(tweetId, mediaId);
+          const variants = await collectDownloadVariantsCached(tweetId, effectiveMediaId);
           if (!variants.length) {
             throw new Error(
               "Video stream not found. Play the video for a few seconds and try again."
             );
           }
 
-          const filename = buildFilename(tweetId || mediaId, selectedVariant || variants[0]);
-          result = await downloadWithVariants(variants, selectedVariant, filename);
+          if (!retrySelectedVariant) {
+            retrySelectedVariant = pickAudioIncludedVariant(variants);
+          }
+
+          const filename = buildFilename(
+            tweetId || effectiveMediaId,
+            retrySelectedVariant || variants[0]
+          );
+          result = await downloadWithVariants(variants, retrySelectedVariant, filename);
         }
 
         sendResponse({
           ok: true,
           note:
-            result.mode === "hls"
+            result.audioIncluded === false
+              ? "Saved stream has no embedded audio track."
+              : result.mode === "hls"
               ? "HLS fallback: downloaded the selected video stream."
               : ""
         });
@@ -117,6 +173,9 @@ async function collectDownloadVariants(tweetId, mediaId) {
 
   const playlistUrls = getObservedPlaylistUrls(mediaId, tweetId);
   const hlsVariants = await resolveHlsVariants(playlistUrls);
+  const effectiveHlsVariants = hlsVariants.filter(
+    (variant) => variant && variant.kind === "hls" && !variant.requiresAudioMux
+  );
 
   // Prefer MP4 when the same resolution exists in both MP4 and HLS.
   const byResolution = new Map();
@@ -130,7 +189,7 @@ async function collectDownloadVariants(tweetId, mediaId) {
     }
   }
 
-  for (const variant of hlsVariants) {
+  for (const variant of effectiveHlsVariants) {
     const key = variant.width && variant.height ? `${variant.width}x${variant.height}` : "";
     if (!byResolution.has(key)) {
       byResolution.set(key, variant);
@@ -155,29 +214,62 @@ async function collectDownloadVariantsCached(tweetId, mediaId) {
 
 async function downloadWithVariants(variants, selectedVariant, filename) {
   if (selectedVariant) {
-    return downloadOneVariant(selectedVariant, filename);
+    if (selectedVariant.kind === "mp4") {
+      const mp4Variants = variants.filter((item) => item && item.kind === "mp4");
+      const prioritizedMp4 = await prioritizeMp4VariantsForAudio(mp4Variants);
+      const selectedFromPrioritized = prioritizedMp4.find(
+        (item) => item.url === selectedVariant.url
+      );
+      const hasAudioAlternative = prioritizedMp4.some((item) => item.hasAudio === true);
+      const preferredSelected =
+        hasAudioAlternative && selectedFromPrioritized && selectedFromPrioritized.hasAudio === false
+          ? prioritizedMp4.find((item) => item.hasAudio === true) || selectedVariant
+          : selectedFromPrioritized || selectedVariant;
+      return downloadOneVariant(preferredSelected, filename);
+    }
+
+    const preferredSelected =
+      selectedVariant.kind === "hls" && selectedVariant.requiresAudioMux
+        ? pickAudioIncludedVariant(variants)
+        : selectedVariant;
+    if (!preferredSelected) {
+      throw new Error(
+        "Only split HLS streams were found (audio/video separate). Play the post for a few seconds and retry to expose MP4 variants with audio."
+      );
+    }
+    return downloadOneVariant(preferredSelected, filename);
   }
 
+  let lastError = null;
+
   // Without explicit selection, try direct MP4 variants first.
-  for (const variant of variants.filter((item) => item.kind === "mp4")) {
+  const prioritizedMp4 = await prioritizeMp4VariantsForAudio(
+    variants.filter((item) => item.kind === "mp4")
+  );
+  for (const variant of prioritizedMp4) {
     try {
       return await downloadOneVariant(variant, filename);
-    } catch (_error) {
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
       // Try the next one.
     }
   }
 
   // Fallback to HLS variants.
-  for (const variant of variants.filter((item) => item.kind === "hls")) {
+  for (const variant of variants.filter(
+    (item) => item.kind === "hls" && !item.requiresAudioMux
+  )) {
     try {
       return await downloadOneVariant(variant, filename);
-    } catch (_error) {
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
       // Try the next one.
     }
   }
 
+  const suffix = lastError ? ` Last error: ${lastError.message}` : "";
   throw new Error(
-    "Variants were found, but none are currently downloadable. Play the video and try again."
+    `Variants were found, but none are currently downloadable.${suffix}`
   );
 }
 
@@ -197,10 +289,18 @@ async function downloadOneVariant(variant, filename) {
       saveAs: false,
       conflictAction: "uniquify"
     });
-    return { mode: "mp4" };
+    return {
+      mode: "mp4",
+      audioIncluded: variant.hasAudio !== false
+    };
   }
 
   if (variant.kind === "hls") {
+    if (variant.requiresAudioMux) {
+      throw new Error(
+        "This HLS variant requires audio/video muxing and cannot be saved as a single MP4 yet."
+      );
+    }
     const dataUrl = await buildVideoDataUrlFromHlsPlaylist(variant.playlistUrl);
     await chrome.downloads.download({
       url: dataUrl,
@@ -208,7 +308,7 @@ async function downloadOneVariant(variant, filename) {
       saveAs: false,
       conflictAction: "uniquify"
     });
-    return { mode: "hls" };
+    return { mode: "hls", audioIncluded: !variant.requiresAudioMux };
   }
 
   throw new Error("Unknown variant type.");
@@ -235,34 +335,81 @@ async function resolveMp4Candidates(tweetId, mediaId) {
 }
 
 async function getCandidatesFromSyndication(tweetId) {
-  const url = new URL(SYNDICATION_URL);
-  url.searchParams.set("id", tweetId);
-  url.searchParams.set("lang", "en");
+  const requestUrls = buildSyndicationRequestUrls(tweetId);
 
-  try {
-    const response = await fetchWithTimeout(
-      url.toString(),
-      {
-        method: "GET",
-        cache: "no-store",
-        credentials: "omit"
-      },
-      FETCH_TIMEOUT_MS
-    );
+  for (const requestUrl of requestUrls) {
+    try {
+      const response = await fetchWithTimeout(
+        requestUrl,
+        {
+          method: "GET",
+          cache: "no-store",
+          credentials: "omit"
+        },
+        FETCH_TIMEOUT_MS
+      );
 
-    if (!response.ok) {
-      return [];
+      if (!response.ok) {
+        continue;
+      }
+
+      const data = await response.json();
+      if (!data || Object.keys(data).length === 0) {
+        continue;
+      }
+
+      const candidates = collectMp4Candidates(data, "syndication");
+      if (candidates.length) {
+        return candidates;
+      }
+    } catch (_error) {
+      // Try the next syndication URL.
     }
-
-    const data = await response.json();
-    if (!data || Object.keys(data).length === 0) {
-      return [];
-    }
-
-    return collectMp4Candidates(data, "syndication");
-  } catch (_error) {
-    return [];
   }
+
+  return [];
+}
+
+function buildSyndicationRequestUrls(tweetId) {
+  const urls = [];
+  const base = new URL(SYNDICATION_URL);
+  base.searchParams.set("id", tweetId);
+  base.searchParams.set("lang", "en");
+
+  // Since early 2026, this endpoint frequently returns {} without token.
+  const withToken = new URL(base.toString());
+  withToken.searchParams.set("token", buildSyndicationToken(tweetId));
+  urls.push(withToken.toString());
+
+  // Keep a legacy fallback for environments that still serve without token.
+  urls.push(base.toString());
+
+  return urls;
+}
+
+function buildSyndicationToken(tweetId) {
+  const nowMinute = Math.floor(Date.now() / 60000);
+  return `${tweetId}.${nowMinute}.xvd`;
+}
+
+function normalizeVideoTwimgUrl(rawUrl) {
+  if (typeof rawUrl !== "string") {
+    return "";
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return "";
+  }
+
+  const withHttps = trimmed.replace(
+    /^http:\/\/video\.twimg\.com\//i,
+    "https://video.twimg.com/"
+  );
+  if (!/^https:\/\/video\.twimg\.com\//i.test(withHttps)) {
+    return "";
+  }
+
+  return stripHash(withHttps);
 }
 
 function collectMp4Candidates(root, source = "observed") {
@@ -272,7 +419,19 @@ function collectMp4Candidates(root, source = "observed") {
 
   while (stack.length) {
     const node = stack.pop();
-    if (!node || typeof node !== "object") {
+    if (!node) {
+      continue;
+    }
+
+    if (typeof node === "string") {
+      const normalizedUrl = normalizeVideoTwimgUrl(node);
+      if (normalizedUrl && MP4_RE.test(normalizedUrl)) {
+        candidates.push(buildCandidate(normalizedUrl, 0, 0, source));
+      }
+      continue;
+    }
+
+    if (typeof node !== "object") {
       continue;
     }
     if (seen.has(node)) {
@@ -289,27 +448,48 @@ function collectMp4Candidates(root, source = "observed") {
 
     if (Array.isArray(node.variants)) {
       for (const variant of node.variants) {
-        if (!variant || typeof variant.url !== "string") {
+        if (!variant || typeof variant !== "object") {
           continue;
         }
-        if (!MP4_RE.test(variant.url)) {
+
+        const rawUrl =
+          typeof variant.url === "string"
+            ? variant.url
+            : typeof variant.src === "string"
+            ? variant.src
+            : "";
+        const normalizedUrl = normalizeVideoTwimgUrl(rawUrl);
+        if (!normalizedUrl || !MP4_RE.test(normalizedUrl)) {
           continue;
         }
+
+        const contentType = String(
+          variant.content_type || variant.contentType || variant.type || ""
+        ).toLowerCase();
         if (
-          variant.content_type &&
-          variant.content_type !== "video/mp4" &&
-          variant.content_type !== "application/octet-stream"
+          contentType &&
+          contentType !== "video/mp4" &&
+          contentType !== "application/octet-stream"
         ) {
           continue;
         }
         candidates.push(
-          buildCandidate(variant.url, variant.bitrate || 0, 0, source)
+          buildCandidate(normalizedUrl, variant.bitrate || 0, 0, source)
         );
       }
     }
 
-    if (typeof node.url === "string" && MP4_RE.test(node.url)) {
-      candidates.push(buildCandidate(node.url, node.bitrate || 0, 0, source));
+    const directUrl =
+      typeof node.url === "string"
+        ? node.url
+        : typeof node.src === "string"
+        ? node.src
+        : "";
+    const normalizedDirectUrl = normalizeVideoTwimgUrl(directUrl);
+    if (normalizedDirectUrl && MP4_RE.test(normalizedDirectUrl)) {
+      candidates.push(
+        buildCandidate(normalizedDirectUrl, node.bitrate || 0, 0, source)
+      );
     }
 
     for (const value of Object.values(node)) {
@@ -323,34 +503,71 @@ function collectMp4Candidates(root, source = "observed") {
 }
 
 function rememberObservedUrl(url) {
-  const mediaId = extractMediaIdFromVideoUrl(url);
+  const normalizedUrl = normalizeVideoTwimgUrl(url);
+  if (!normalizedUrl) {
+    return;
+  }
+
+  const mediaId = extractMediaKeyFromVideoUrl(normalizedUrl);
   if (!mediaId) {
     return;
   }
 
   const entry = ensureObservedMediaEntry(mediaId);
 
-  if (MP4_RE.test(url)) {
-    entry.mp4ByUrl.set(url, buildCandidate(url, 0, Date.now(), "observed"));
+  if (MP4_RE.test(normalizedUrl)) {
+    entry.mp4ByUrl.set(
+      normalizedUrl,
+      buildCandidate(normalizedUrl, 0, Date.now(), "observed")
+    );
     trimMapByLimit(entry.mp4ByUrl, CAPTURE_LIMIT_PER_MEDIA, (item) => item.seenAt);
     return;
   }
 
-  if (M3U8_RE.test(url)) {
-    const cleanUrl = stripHash(url);
+  if (M3U8_RE.test(normalizedUrl)) {
+    const cleanUrl = stripHash(normalizedUrl);
     entry.playlists.set(cleanUrl, Date.now());
     trimMapByLimit(entry.playlists, PLAYLIST_LIMIT_PER_MEDIA, (seenAt) => seenAt);
   }
 }
 
-function rememberPlaylistHints(playlistHints, fallbackMediaId) {
-  for (const rawUrl of playlistHints) {
-    if (!M3U8_RE.test(rawUrl)) {
+function rememberMediaHints(mediaHints, fallbackMediaId) {
+  for (const rawUrl of mediaHints) {
+    const cleanUrl = normalizeVideoTwimgUrl(rawUrl);
+    if (!cleanUrl) {
+      continue;
+    }
+    const mediaIdFromUrl = extractMediaKeyFromVideoUrl(cleanUrl);
+    const mediaId = mediaIdFromUrl || fallbackMediaId;
+    if (!mediaId) {
       continue;
     }
 
-    const cleanUrl = stripHash(rawUrl);
-    const mediaIdFromUrl = extractMediaIdFromVideoUrl(cleanUrl);
+    const entry = ensureObservedMediaEntry(mediaId);
+
+    if (MP4_RE.test(cleanUrl)) {
+      entry.mp4ByUrl.set(
+        cleanUrl,
+        buildCandidate(cleanUrl, 0, Date.now(), "hint")
+      );
+      trimMapByLimit(entry.mp4ByUrl, CAPTURE_LIMIT_PER_MEDIA, (item) => item.seenAt);
+      continue;
+    }
+
+    if (M3U8_RE.test(cleanUrl)) {
+      entry.playlists.set(cleanUrl, Date.now());
+      trimMapByLimit(entry.playlists, PLAYLIST_LIMIT_PER_MEDIA, (seenAt) => seenAt);
+    }
+  }
+}
+
+function rememberPlaylistHints(playlistHints, fallbackMediaId) {
+  for (const rawUrl of playlistHints) {
+    const cleanUrl = normalizeVideoTwimgUrl(rawUrl);
+    if (!cleanUrl || !M3U8_RE.test(cleanUrl)) {
+      continue;
+    }
+    const mediaIdFromUrl = extractMediaKeyFromVideoUrl(cleanUrl);
     const mediaId = mediaIdFromUrl || fallbackMediaId;
     if (!mediaId) {
       continue;
@@ -452,6 +669,7 @@ function buildCandidate(url, bitrate = 0, seenAt = 0, source = "observed") {
   const { width, height } = parseResolutionFromText(url);
   const isAudio = AUDIO_TRACK_RE.test(url);
   const isInit = INIT_SEGMENT_PATH_RE.test(url);
+  const isGifLike = /\/tweet_video\//i.test(url);
 
   return {
     url,
@@ -462,6 +680,7 @@ function buildCandidate(url, bitrate = 0, seenAt = 0, source = "observed") {
     source,
     isAudio,
     isInit,
+    isGifLike,
     isLikelyDirectVideo: isLikelyDirectVideoMp4(url)
   };
 }
@@ -500,7 +719,8 @@ function toDirectMp4Variants(candidates) {
       width: candidate.width,
       height: candidate.height,
       bitrate: candidate.bitrate || 0,
-      label: formatVariantLabel(candidate.width, candidate.height, "MP4"),
+      mediaKind: candidate.isGifLike ? "gif" : "video",
+      label: formatVariantLabel(candidate.width, candidate.height),
       score: rankCandidate(candidate)
     };
     const existing = byUrl.get(variant.url);
@@ -513,7 +733,9 @@ function toDirectMp4Variants(candidates) {
 }
 
 async function resolveHlsVariants(playlistUrls) {
-  const uniqueUrls = Array.from(new Set(playlistUrls)).slice(0, 10);
+  const uniqueUrls = expandPlaylistCandidates(playlistUrls).slice(0, 20);
+  let bestMasterVariants = [];
+  let bestMasterResolutionCount = 0;
 
   // 1) Try to find a master playlist with multiple resolutions.
   for (const playlistUrl of uniqueUrls) {
@@ -522,9 +744,17 @@ async function resolveHlsVariants(playlistUrls) {
       if (!text.includes("#EXT-X-STREAM-INF")) {
         continue;
       }
-      const variants = parseMasterPlaylist(text, playlistUrl);
-      if (variants.length) {
-        return dedupeVariantsByPlaylistUrl(variants).sort(variantSortDesc);
+      const variants = parseMasterPlaylist(text, playlistUrl).map(
+        normalizeVariantResolution
+      );
+      const resolutionCount = countDistinctResolutionKeys(variants);
+      if (
+        resolutionCount > bestMasterResolutionCount ||
+        (resolutionCount === bestMasterResolutionCount &&
+          variants.length > bestMasterVariants.length)
+      ) {
+        bestMasterVariants = variants;
+        bestMasterResolutionCount = resolutionCount;
       }
     } catch (_error) {
       // Next URL.
@@ -538,17 +768,81 @@ async function resolveHlsVariants(playlistUrls) {
     if (!width || !height) {
       continue;
     }
+    const likelyVideoOnly = /\/vid\//i.test(playlistUrl);
     fallback.push({
       kind: "hls",
       playlistUrl,
       width,
       height,
       bandwidth: 0,
-      label: formatVariantLabel(width, height, "HLS")
+      audioPlaylistUrl: "",
+      hasAudioCodec: false,
+      requiresAudioMux: likelyVideoOnly,
+      label: formatVariantLabel(width, height)
     });
   }
+  const dedupedFallback = dedupeVariantsByPlaylistUrl(fallback).map(
+    normalizeVariantResolution
+  );
+  const fallbackResolutionCount = countDistinctResolutionKeys(dedupedFallback);
 
-  return dedupeVariantsByPlaylistUrl(fallback).sort(variantSortDesc);
+  let chosen = [];
+  if (bestMasterVariants.length && bestMasterResolutionCount >= fallbackResolutionCount) {
+    chosen = dedupeVariantsByPlaylistUrl(bestMasterVariants).sort(variantSortDesc);
+  } else if (dedupedFallback.length) {
+    chosen = dedupedFallback.sort(variantSortDesc);
+  } else {
+    chosen = dedupeVariantsByPlaylistUrl(bestMasterVariants).sort(variantSortDesc);
+  }
+
+  if (!chosen.length) {
+    return chosen;
+  }
+
+  return addEstimatedSizesToHlsVariants(chosen);
+}
+
+function expandPlaylistCandidates(playlistUrls) {
+  const ordered = [];
+  const seen = new Set();
+
+  for (const rawUrl of playlistUrls) {
+    if (typeof rawUrl !== "string" || !rawUrl) {
+      continue;
+    }
+
+    if (!seen.has(rawUrl)) {
+      seen.add(rawUrl);
+      ordered.push(rawUrl);
+    }
+
+    const inferredMaster = inferMasterPlaylistUrl(rawUrl);
+    if (inferredMaster && !seen.has(inferredMaster)) {
+      seen.add(inferredMaster);
+      ordered.push(inferredMaster);
+    }
+  }
+
+  return ordered;
+}
+
+function inferMasterPlaylistUrl(playlistUrl) {
+  try {
+    const parsed = new URL(playlistUrl);
+    const originalPath = parsed.pathname;
+    const masterPath = originalPath
+      .replace(/\/pl\/(?:avc1|hevc|vp9)\/\d+x\d+\//i, "/pl/")
+      .replace(/\/pl\/\d+x\d+\//i, "/pl/");
+
+    if (masterPath === originalPath) {
+      return "";
+    }
+
+    parsed.pathname = masterPath;
+    return parsed.toString();
+  } catch (_error) {
+    return "";
+  }
 }
 
 function parseMasterPlaylist(text, masterUrl) {
@@ -596,6 +890,10 @@ function parseMasterPlaylist(text, masterUrl) {
       10
     );
     const audioGroup = attrs.AUDIO || "";
+    const audioPlaylistUrl = audioByGroup.get(audioGroup) || "";
+    const codecs = String(attrs.CODECS || "").toLowerCase();
+    const hasAudioCodec = /(?:mp4a|aac|ac-3|ec-3|opus|vorbis)/i.test(codecs);
+    const requiresAudioMux = Boolean(audioGroup && audioPlaylistUrl);
 
     variants.push({
       kind: "hls",
@@ -603,8 +901,10 @@ function parseMasterPlaylist(text, masterUrl) {
       width: parsed.width,
       height: parsed.height,
       bandwidth: Number.isFinite(bandwidth) ? bandwidth : 0,
-      audioPlaylistUrl: audioByGroup.get(audioGroup) || "",
-      label: formatVariantLabel(parsed.width, parsed.height, "HLS")
+      audioPlaylistUrl,
+      hasAudioCodec,
+      requiresAudioMux,
+      label: formatVariantLabel(parsed.width, parsed.height)
     });
   }
 
@@ -621,7 +921,230 @@ function parseHlsAttributes(input) {
   return attrs;
 }
 
-async function buildVideoDataUrlFromHlsPlaylist(playlistUrl) {
+async function addEstimatedSizesToHlsVariants(variants) {
+  let fallbackDurationSeconds = 0;
+  const output = [];
+
+  for (const variant of variants) {
+    let estimatedBytes = await estimateHlsVariantBytes(variant);
+
+    if (!(estimatedBytes > 0)) {
+      if (!(fallbackDurationSeconds > 0)) {
+        fallbackDurationSeconds = await resolveCommonHlsDurationSeconds(variants);
+      }
+      estimatedBytes = estimateHlsBytesFromBandwidth(
+        variant,
+        fallbackDurationSeconds
+      );
+    }
+
+    if (estimatedBytes > 0) {
+      output.push({
+        ...variant,
+        estimatedBytes,
+        label: formatVariantLabel(variant.width, variant.height, estimatedBytes)
+      });
+    } else {
+      output.push(variant);
+    }
+  }
+
+  return output;
+}
+
+async function estimateHlsVariantBytes(variant) {
+  if (!variant || typeof variant.playlistUrl !== "string") {
+    return 0;
+  }
+
+  const playlistCacheKey = `playlist:${variant.playlistUrl}`;
+  const cached = getCachedHlsSizeEstimate(playlistCacheKey);
+  if (cached > 0) {
+    return cached;
+  }
+
+  try {
+    const media = await resolveMediaPlaylistForHls(variant.playlistUrl);
+    if (!media.segmentUrls.length) {
+      return 0;
+    }
+
+    const sampleUrls = selectSampleUrls(
+      media.segmentUrls,
+      HLS_ESTIMATE_SAMPLE_SEGMENTS
+    );
+    if (!sampleUrls.length) {
+      return 0;
+    }
+
+    let sampledBytes = 0;
+    let sampledCount = 0;
+
+    for (const segmentUrl of sampleUrls) {
+      const bytes = await probeUrlTotalBytesCached(segmentUrl);
+      if (bytes > 0) {
+        sampledBytes += bytes;
+        sampledCount += 1;
+      }
+    }
+
+    if (!sampledCount) {
+      return 0;
+    }
+
+    const avgSegmentBytes = sampledBytes / sampledCount;
+    let estimatedBytes = Math.round(avgSegmentBytes * media.segmentUrls.length);
+
+    if (media.initSegmentUrl) {
+      const initBytes = await probeUrlTotalBytesCached(media.initSegmentUrl);
+      if (initBytes > 0) {
+        estimatedBytes += initBytes;
+      }
+    }
+
+    if (estimatedBytes > 0) {
+      setCachedHlsSizeEstimate(playlistCacheKey, estimatedBytes);
+      if (media.playlistUrl && media.playlistUrl !== variant.playlistUrl) {
+        setCachedHlsSizeEstimate(`playlist:${media.playlistUrl}`, estimatedBytes);
+      }
+      return estimatedBytes;
+    }
+  } catch (_error) {
+    return 0;
+  }
+
+  return 0;
+}
+
+function estimateHlsBytesFromBandwidth(variant, durationSeconds) {
+  if (!(durationSeconds > 0)) {
+    return 0;
+  }
+
+  const bandwidth = Number.isFinite(Number(variant.bandwidth))
+    ? Number(variant.bandwidth)
+    : 0;
+  if (bandwidth <= 0) {
+    return 0;
+  }
+
+  return Math.round((durationSeconds * bandwidth) / 8);
+}
+
+function selectSampleUrls(urls, sampleCount) {
+  if (!Array.isArray(urls) || !urls.length || sampleCount <= 0) {
+    return [];
+  }
+  if (urls.length <= sampleCount) {
+    return urls.slice();
+  }
+
+  const chosenIndexes = new Set();
+  const spread = sampleCount - 1;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const ratio = spread > 0 ? i / spread : 0;
+    const index = Math.round(ratio * (urls.length - 1));
+    chosenIndexes.add(index);
+  }
+
+  return Array.from(chosenIndexes)
+    .sort((a, b) => a - b)
+    .map((index) => urls[index]);
+}
+
+async function probeUrlTotalBytesCached(url) {
+  const cacheKey = `url:${url}`;
+  const cached = getCachedHlsSizeEstimate(cacheKey);
+  if (cached > 0) {
+    return cached;
+  }
+
+  const bytes = await probeUrlTotalBytes(url);
+  if (bytes > 0) {
+    setCachedHlsSizeEstimate(cacheKey, bytes);
+  }
+  return bytes;
+}
+
+async function probeUrlTotalBytes(url) {
+  try {
+    const headResponse = await fetchWithTimeout(
+      url,
+      {
+        method: "HEAD",
+        cache: "no-store",
+        credentials: "omit"
+      },
+      HLS_ESTIMATE_URL_PROBE_TIMEOUT_MS
+    );
+    if (headResponse.ok) {
+      const total = extractTotalBytes(
+        headResponse.headers.get("content-range"),
+        headResponse.headers.get("content-length")
+      );
+      if (total > 0) {
+        return total;
+      }
+    }
+  } catch (_error) {
+    // Fallback to ranged GET.
+  }
+
+  try {
+    const getResponse = await fetchWithTimeout(
+      url,
+      {
+        method: "GET",
+        headers: { Range: "bytes=0-0" },
+        cache: "no-store",
+        credentials: "omit"
+      },
+      HLS_ESTIMATE_URL_PROBE_TIMEOUT_MS
+    );
+    if (!getResponse.ok) {
+      return 0;
+    }
+
+    const total = extractTotalBytes(
+      getResponse.headers.get("content-range"),
+      getResponse.headers.get("content-length")
+    );
+
+    if (getResponse.body) {
+      try {
+        await getResponse.body.cancel();
+      } catch (_error) {
+        // Ignore body cancellation errors.
+      }
+    }
+
+    return total > 0 ? total : 0;
+  } catch (_error) {
+    return 0;
+  }
+}
+
+async function resolveCommonHlsDurationSeconds(variants) {
+  for (const variant of variants.slice(0, 4)) {
+    if (!variant || typeof variant.playlistUrl !== "string") {
+      continue;
+    }
+
+    try {
+      const media = await resolveMediaPlaylistForHls(variant.playlistUrl);
+      const duration = media.durationSeconds || 0;
+      if (duration > 0) {
+        return duration;
+      }
+    } catch (_error) {
+      // Try next candidate.
+    }
+  }
+
+  return 0;
+}
+
+async function resolveMediaPlaylistForHls(playlistUrl) {
   let text = await fetchTextWithTimeout(playlistUrl, FETCH_TIMEOUT_MS);
   let resolvedPlaylistUrl = playlistUrl;
 
@@ -629,13 +1152,20 @@ async function buildVideoDataUrlFromHlsPlaylist(playlistUrl) {
   if (text.includes("#EXT-X-STREAM-INF")) {
     const variants = parseMasterPlaylist(text, playlistUrl).sort(variantSortDesc);
     if (!variants.length) {
-    throw new Error("HLS master playlist is empty.");
+      throw new Error("HLS master playlist is empty.");
     }
     resolvedPlaylistUrl = variants[0].playlistUrl;
     text = await fetchTextWithTimeout(resolvedPlaylistUrl, FETCH_TIMEOUT_MS);
   }
 
-  const media = parseMediaPlaylist(text, resolvedPlaylistUrl);
+  return {
+    ...parseMediaPlaylist(text, resolvedPlaylistUrl),
+    playlistUrl: resolvedPlaylistUrl
+  };
+}
+
+async function buildVideoDataUrlFromHlsPlaylist(playlistUrl) {
+  const media = await resolveMediaPlaylistForHls(playlistUrl);
   if (!media.initSegmentUrl || !media.segmentUrls.length) {
     throw new Error("HLS media playlist does not contain required segments.");
   }
@@ -691,6 +1221,8 @@ function parseMediaPlaylist(text, playlistUrl) {
 
   let initSegmentUrl = "";
   const segmentUrls = [];
+  let durationSeconds = 0;
+  let pendingExtInfSeconds = 0;
 
   for (const line of lines) {
     if (line.startsWith("#EXT-X-MAP:")) {
@@ -701,18 +1233,30 @@ function parseMediaPlaylist(text, playlistUrl) {
       continue;
     }
 
+    if (line.startsWith("#EXTINF:")) {
+      const value = line.slice("#EXTINF:".length).split(",")[0].trim();
+      const seconds = Number.parseFloat(value);
+      pendingExtInfSeconds =
+        Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+      continue;
+    }
+
     if (!line.startsWith("#")) {
       segmentUrls.push(toAbsoluteUrl(line, playlistUrl));
+      durationSeconds += pendingExtInfSeconds;
+      pendingExtInfSeconds = 0;
     }
   }
 
-  return { initSegmentUrl, segmentUrls };
+  return { initSegmentUrl, segmentUrls, durationSeconds };
 }
 
 async function probeDirectMp4Url(url) {
   if (!isLikelyDirectVideoMp4(url)) {
     return false;
   }
+
+  const isTweetGif = /\/tweet_video\//i.test(url);
 
   try {
     const response = await fetchWithTimeout(
@@ -742,7 +1286,8 @@ async function probeDirectMp4Url(url) {
       response.headers.get("content-range"),
       response.headers.get("content-length")
     );
-    if (total > 0 && total < MIN_PROGRESSIVE_BYTES) {
+    const minBytes = isTweetGif ? MIN_TWEET_GIF_BYTES : MIN_PROGRESSIVE_BYTES;
+    if (total > 0 && total < minBytes) {
       return false;
     }
 
@@ -754,13 +1299,142 @@ async function probeDirectMp4Url(url) {
       return false;
     }
     if (!looksLikeMp4(bytes)) {
-      return false;
+      // X animated GIFs can still be valid MP4 streams even when this quick signature test is inconclusive.
+      if (!isTweetGif) {
+        return false;
+      }
     }
 
     return true;
   } catch (_error) {
     return false;
   }
+}
+
+async function prioritizeMp4VariantsForAudio(mp4Variants) {
+  if (!Array.isArray(mp4Variants) || !mp4Variants.length) {
+    return [];
+  }
+
+  const enriched = [];
+  for (const variant of mp4Variants) {
+    if (!variant || typeof variant.url !== "string") {
+      continue;
+    }
+    const hasAudio = await probeMp4HasAudioTrack(variant.url);
+    enriched.push({
+      ...variant,
+      hasAudio
+    });
+  }
+
+  enriched.sort((a, b) => {
+    const aAudio = a.hasAudio === true ? 1 : 0;
+    const bAudio = b.hasAudio === true ? 1 : 0;
+    if (bAudio !== aAudio) {
+      return bAudio - aAudio;
+    }
+    return variantSortDesc(a, b);
+  });
+
+  return enriched;
+}
+
+async function probeMp4HasAudioTrack(url) {
+  const cached = getCachedMp4AudioProbe(url);
+  if (cached !== null) {
+    return cached;
+  }
+
+  try {
+    const firstChunkResponse = await fetchWithTimeout(
+      url,
+      {
+        method: "GET",
+        headers: { Range: `bytes=0-${MP4_AUDIO_PROBE_RANGE_SIZE - 1}` },
+        cache: "no-store",
+        credentials: "omit"
+      },
+      FETCH_TIMEOUT_MS
+    );
+    if (!firstChunkResponse.ok) {
+      setCachedMp4AudioProbe(url, false);
+      return false;
+    }
+
+    const totalBytes = extractTotalBytes(
+      firstChunkResponse.headers.get("content-range"),
+      firstChunkResponse.headers.get("content-length")
+    );
+    const firstChunk = new Uint8Array(await firstChunkResponse.arrayBuffer());
+
+    let hasAudio = looksLikeMp4AudioTrack(firstChunk);
+    if (!hasAudio && totalBytes > MP4_AUDIO_PROBE_RANGE_SIZE * 2) {
+      const start = Math.max(0, totalBytes - MP4_AUDIO_PROBE_RANGE_SIZE);
+      const tailResponse = await fetchWithTimeout(
+        url,
+        {
+          method: "GET",
+          headers: { Range: `bytes=${start}-${totalBytes - 1}` },
+          cache: "no-store",
+          credentials: "omit"
+        },
+        FETCH_TIMEOUT_MS
+      );
+
+      if (tailResponse.ok) {
+        const tailChunk = new Uint8Array(await tailResponse.arrayBuffer());
+        hasAudio = looksLikeMp4AudioTrack(tailChunk);
+      }
+    }
+
+    setCachedMp4AudioProbe(url, hasAudio);
+    return hasAudio;
+  } catch (_error) {
+    setCachedMp4AudioProbe(url, false);
+    return false;
+  }
+}
+
+function looksLikeMp4AudioTrack(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 16) {
+    return false;
+  }
+
+  return (
+    hasAsciiToken(bytes, "soun") ||
+    hasAsciiToken(bytes, "mp4a") ||
+    hasAsciiToken(bytes, "ac-3") ||
+    hasAsciiToken(bytes, "ec-3") ||
+    hasAsciiToken(bytes, "opus")
+  );
+}
+
+function hasAsciiToken(bytes, token) {
+  if (!(bytes instanceof Uint8Array) || typeof token !== "string" || !token) {
+    return false;
+  }
+
+  const encoded = new TextEncoder().encode(token);
+  if (!encoded.length || bytes.length < encoded.length) {
+    return false;
+  }
+
+  const limit = bytes.length - encoded.length;
+  for (let i = 0; i <= limit; i += 1) {
+    let matched = true;
+    for (let j = 0; j < encoded.length; j += 1) {
+      if (bytes[i + j] !== encoded[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 async function fetchTextWithTimeout(url, timeoutMs) {
@@ -839,6 +1513,66 @@ function dedupeVariantsByPlaylistUrl(variants) {
   return Array.from(byUrl.values());
 }
 
+function normalizeVariantResolution(variant) {
+  if (!variant || typeof variant !== "object") {
+    return variant;
+  }
+  if (variant.width && variant.height) {
+    return variant;
+  }
+  const parsed = parseResolutionFromText(variant.playlistUrl || "");
+  return {
+    ...variant,
+    width: parsed.width,
+    height: parsed.height,
+    label: formatVariantLabel(parsed.width, parsed.height)
+  };
+}
+
+function countDistinctResolutionKeys(variants) {
+  const keys = new Set();
+  for (const variant of variants) {
+    if (!variant || typeof variant !== "object") {
+      continue;
+    }
+    const key =
+      variant.width && variant.height
+        ? `${variant.width}x${variant.height}`
+        : "";
+    if (key) {
+      keys.add(key);
+    }
+  }
+  return keys.size;
+}
+
+function pickAudioIncludedVariant(variants) {
+  if (!Array.isArray(variants) || !variants.length) {
+    return null;
+  }
+
+  const mp4WithAudio = variants.find(
+    (variant) => variant && variant.kind === "mp4" && variant.hasAudio === true
+  );
+  if (mp4WithAudio) {
+    return mp4WithAudio;
+  }
+
+  const mp4Variant = variants.find(
+    (variant) => variant && variant.kind === "mp4" && variant.hasAudio !== false
+  );
+  if (mp4Variant) {
+    return mp4Variant;
+  }
+
+  return (
+    variants.find(
+      (variant) =>
+        variant && variant.kind === "hls" && !variant.requiresAudioMux
+    ) || null
+  );
+}
+
 function variantSortDesc(a, b) {
   const areaA = (a.width || 0) * (a.height || 0);
   const areaB = (b.width || 0) * (b.height || 0);
@@ -862,24 +1596,37 @@ function parseResolutionFromText(text) {
   };
 }
 
-function formatVariantLabel(width, height, suffix) {
-  if (width && height) {
-    return `${width}x${height}${suffix ? ` (${suffix})` : ""}`;
+function formatVariantLabel(width, height, estimatedBytes = 0) {
+  const base = width && height ? `${width}x${height}` : "Auto";
+  if (!estimatedBytes || estimatedBytes <= 0) {
+    return base;
   }
-  return suffix || "Default";
+
+  const estimatedMb = estimatedBytes / (1024 * 1024);
+  const sizeText =
+    estimatedMb >= 100
+      ? `${Math.round(estimatedMb)}MB`
+      : `${estimatedMb.toFixed(1)}MB`;
+
+  return `${base} (~${sizeText})`;
 }
 
 function sanitizeVariant(value) {
   if (!value || typeof value !== "object") {
     return null;
   }
+  const mediaKind =
+    value.mediaKind === "gif" || value.mediaKind === "video" ? value.mediaKind : "video";
+
   if (value.kind === "mp4" && typeof value.url === "string") {
     return {
       kind: "mp4",
       url: value.url,
       width: Number.parseInt(value.width || 0, 10) || 0,
       height: Number.parseInt(value.height || 0, 10) || 0,
-      label: typeof value.label === "string" ? value.label : ""
+      label: typeof value.label === "string" ? value.label : "",
+      hasAudio: typeof value.hasAudio === "boolean" ? value.hasAudio : undefined,
+      mediaKind
     };
   }
   if (value.kind === "hls" && typeof value.playlistUrl === "string") {
@@ -888,7 +1635,9 @@ function sanitizeVariant(value) {
       playlistUrl: value.playlistUrl,
       width: Number.parseInt(value.width || 0, 10) || 0,
       height: Number.parseInt(value.height || 0, 10) || 0,
-      label: typeof value.label === "string" ? value.label : ""
+      label: typeof value.label === "string" ? value.label : "",
+      requiresAudioMux: Boolean(value.requiresAudioMux),
+      mediaKind: "video"
     };
   }
   return null;
@@ -905,7 +1654,52 @@ function sanitizePlaylistHints(value) {
     .slice(0, 40);
 }
 
+function sanitizeMediaHints(value) {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const hints = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      continue;
+    }
+
+    const url = item.trim();
+    if (!url.startsWith("https://video.twimg.com/")) {
+      continue;
+    }
+    if (!M3U8_RE.test(url) && !MP4_RE.test(url)) {
+      continue;
+    }
+    hints.push(url);
+    if (hints.length >= 40) {
+      break;
+    }
+  }
+
+  return hints;
+}
+
+function deriveEffectiveMediaId(mediaId, mediaHints) {
+  if (mediaId) {
+    return mediaId;
+  }
+
+  for (const hint of mediaHints) {
+    const key = extractMediaKeyFromVideoUrl(stripHash(hint));
+    if (key) {
+      return key;
+    }
+  }
+
+  return "";
+}
+
 function buildVariantCacheKey(tweetId, mediaId) {
+  if (!tweetId && !mediaId) {
+    return "";
+  }
   return `${tweetId || ""}|${mediaId || ""}`;
 }
 
@@ -952,9 +1746,122 @@ function trimVariantCache() {
   }
 }
 
-function extractMediaIdFromVideoUrl(url) {
-  const match = String(url || "").match(MEDIA_ID_RE);
-  return match ? match[1] : "";
+function getCachedHlsSizeEstimate(cacheKey) {
+  if (!cacheKey) {
+    return 0;
+  }
+
+  const entry = hlsSizeEstimateCache.get(cacheKey);
+  if (!entry) {
+    return 0;
+  }
+
+  if (Date.now() - entry.ts > HLS_SIZE_ESTIMATE_CACHE_TTL_MS) {
+    hlsSizeEstimateCache.delete(cacheKey);
+    return 0;
+  }
+
+  return entry.bytes > 0 ? entry.bytes : 0;
+}
+
+function setCachedHlsSizeEstimate(cacheKey, bytes) {
+  if (!cacheKey || !(bytes > 0)) {
+    return;
+  }
+
+  hlsSizeEstimateCache.set(cacheKey, {
+    ts: Date.now(),
+    bytes: Math.round(bytes)
+  });
+  trimHlsSizeEstimateCache();
+}
+
+function trimHlsSizeEstimateCache() {
+  const now = Date.now();
+  for (const [cacheKey, entry] of hlsSizeEstimateCache.entries()) {
+    if (now - entry.ts > HLS_SIZE_ESTIMATE_CACHE_TTL_MS) {
+      hlsSizeEstimateCache.delete(cacheKey);
+    }
+  }
+
+  if (hlsSizeEstimateCache.size <= MAX_HLS_SIZE_ESTIMATE_CACHE_ENTRIES) {
+    return;
+  }
+
+  const ordered = Array.from(hlsSizeEstimateCache.entries()).sort(
+    (a, b) => a[1].ts - b[1].ts
+  );
+  for (
+    let i = 0;
+    i < ordered.length - MAX_HLS_SIZE_ESTIMATE_CACHE_ENTRIES;
+    i += 1
+  ) {
+    hlsSizeEstimateCache.delete(ordered[i][0]);
+  }
+}
+
+function getCachedMp4AudioProbe(url) {
+  if (!url) {
+    return null;
+  }
+
+  const entry = mp4AudioProbeCache.get(url);
+  if (!entry) {
+    return null;
+  }
+
+  if (Date.now() - entry.ts > MP4_AUDIO_PROBE_CACHE_TTL_MS) {
+    mp4AudioProbeCache.delete(url);
+    return null;
+  }
+
+  return Boolean(entry.hasAudio);
+}
+
+function setCachedMp4AudioProbe(url, hasAudio) {
+  if (!url) {
+    return;
+  }
+
+  mp4AudioProbeCache.set(url, {
+    ts: Date.now(),
+    hasAudio: Boolean(hasAudio)
+  });
+  trimMp4AudioProbeCache();
+}
+
+function trimMp4AudioProbeCache() {
+  const now = Date.now();
+  for (const [url, entry] of mp4AudioProbeCache.entries()) {
+    if (now - entry.ts > MP4_AUDIO_PROBE_CACHE_TTL_MS) {
+      mp4AudioProbeCache.delete(url);
+    }
+  }
+
+  if (mp4AudioProbeCache.size <= MAX_MP4_AUDIO_PROBE_CACHE_ENTRIES) {
+    return;
+  }
+
+  const ordered = Array.from(mp4AudioProbeCache.entries()).sort(
+    (a, b) => a[1].ts - b[1].ts
+  );
+  for (
+    let i = 0;
+    i < ordered.length - MAX_MP4_AUDIO_PROBE_CACHE_ENTRIES;
+    i += 1
+  ) {
+    mp4AudioProbeCache.delete(ordered[i][0]);
+  }
+}
+
+function extractMediaKeyFromVideoUrl(url) {
+  const value = String(url || "");
+  const numericMatch = value.match(NUMERIC_MEDIA_ID_RE);
+  if (numericMatch) {
+    return numericMatch[1];
+  }
+  const tweetVideoMatch = value.match(TWEET_VIDEO_MEDIA_ID_RE);
+  return tweetVideoMatch ? tweetVideoMatch[1] : "";
 }
 
 function stripHash(url) {
@@ -1035,7 +1942,7 @@ function uint8ToBase64(bytes) {
   return btoa(binary);
 }
 
-function sanitizeNumericId(value) {
+function sanitizeTweetId(value) {
   if (typeof value !== "string" && typeof value !== "number") {
     return "";
   }
@@ -1043,11 +1950,31 @@ function sanitizeNumericId(value) {
   return /^\d+$/.test(cleaned) ? cleaned : "";
 }
 
+function sanitizeMediaId(value) {
+  if (typeof value !== "string" && typeof value !== "number") {
+    return "";
+  }
+  const cleaned = String(value).trim();
+  if (/^\d+$/.test(cleaned)) {
+    return cleaned;
+  }
+  return /^[a-z0-9_-]{3,120}$/i.test(cleaned) ? cleaned : "";
+}
+
 function buildFilename(id, variant) {
-  const safeId = id && /^\d+$/.test(id) ? id : Date.now().toString();
+  const safeId = sanitizeFilenameToken(id) || Date.now().toString();
+  const prefix = variant && variant.mediaKind === "gif" ? "x-gif" : "x-video";
   const resolution =
     variant && variant.width && variant.height
       ? `-${variant.width}x${variant.height}`
       : "";
-  return `x-video-${safeId}${resolution}.mp4`;
+  return `${prefix}-${safeId}${resolution}.mp4`;
+}
+
+function sanitizeFilenameToken(value) {
+  if (typeof value !== "string" && typeof value !== "number") {
+    return "";
+  }
+  const cleaned = String(value).trim().replace(/[^a-z0-9_-]+/gi, "");
+  return cleaned.slice(0, 48);
 }
