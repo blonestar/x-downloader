@@ -28,12 +28,16 @@ const HLS_ESTIMATE_SAMPLE_SEGMENTS = 4;
 const HLS_ESTIMATE_URL_PROBE_TIMEOUT_MS = 7000;
 const MP4_AUDIO_PROBE_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_MP4_AUDIO_PROBE_CACHE_ENTRIES = 240;
-const MP4_AUDIO_PROBE_RANGE_SIZE = 512 * 1024;
+const MP4_AUDIO_PROBE_RANGE_SIZE = 1024 * 1024;
 
 const BAD_MP4_PATH_RE = /\/pl\/|\.m4s(?:\?|$)|container=fmp4/i;
 const INIT_SEGMENT_PATH_RE = /\/(?:aud|vid)\/[^/]+\/0\/0\//i;
 const AUDIO_TRACK_RE = /\/aud\//i;
 const CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
+const SPLIT_STREAM_MERGE_REQUIRED_ERROR =
+  "This post uses separate video and audio streams on X. Browser-only mode cannot save a single file with sound yet.";
+const NO_AUDIO_TRACK_DETECTED_ERROR =
+  "No audio track was detected in the currently available direct MP4 streams for this post.";
 
 // mediaId -> { mp4ByUrl: Map<string, Candidate>, playlists: Map<string, number> }
 const observedMedia = new Map();
@@ -145,12 +149,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
         sendResponse({
           ok: true,
-          note:
-            result.audioIncluded === false
-              ? "Saved stream has no embedded audio track."
-              : result.mode === "hls"
-              ? "HLS fallback: downloaded the selected video stream."
-              : ""
+          note: buildDownloadNote(result)
         });
         return;
       }
@@ -173,6 +172,13 @@ async function collectDownloadVariants(tweetId, mediaId) {
 
   const playlistUrls = getObservedPlaylistUrls(mediaId, tweetId);
   const hlsVariants = await resolveHlsVariants(playlistUrls);
+  const hasSplitHlsVariants = hlsVariants.some(
+    (variant) => variant && variant.kind === "hls" && variant.requiresAudioMux
+  );
+  const hasSplitSignalFromCandidates = directMp4Variants.some(
+    (variant) => variant && variant.splitHlsDetected
+  );
+  const hasSplitSignal = hasSplitHlsVariants || hasSplitSignalFromCandidates;
   const effectiveHlsVariants = hlsVariants.filter(
     (variant) => variant && variant.kind === "hls" && !variant.requiresAudioMux
   );
@@ -181,11 +187,14 @@ async function collectDownloadVariants(tweetId, mediaId) {
   const byResolution = new Map();
 
   for (const variant of directMp4Variants) {
+    const mp4Variant = hasSplitSignal
+      ? { ...variant, splitHlsDetected: true }
+      : variant;
     const key = variant.width && variant.height ? `${variant.width}x${variant.height}` : "";
     if (!byResolution.has(key)) {
-      byResolution.set(key, variant);
-    } else if (variant.kind === "mp4") {
-      byResolution.set(key, variant);
+      byResolution.set(key, mp4Variant);
+    } else if (mp4Variant.kind === "mp4") {
+      byResolution.set(key, mp4Variant);
     }
   }
 
@@ -217,14 +226,47 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
     if (selectedVariant.kind === "mp4") {
       const mp4Variants = variants.filter((item) => item && item.kind === "mp4");
       const prioritizedMp4 = await prioritizeMp4VariantsForAudio(mp4Variants);
+      const splitHlsDetected = prioritizedMp4.some(
+        (item) => item && item.splitHlsDetected
+      );
+      const hasUnknownAudioCandidate = prioritizedMp4.some(
+        (item) => item.hasAudio === null
+      );
       const selectedFromPrioritized = prioritizedMp4.find(
         (item) => item.url === selectedVariant.url
       );
       const hasAudioAlternative = prioritizedMp4.some((item) => item.hasAudio === true);
+      const unknownAudioCandidate = prioritizedMp4.find(
+        (item) => item.hasAudio === null
+      );
       const preferredSelected =
         hasAudioAlternative && selectedFromPrioritized && selectedFromPrioritized.hasAudio === false
           ? prioritizedMp4.find((item) => item.hasAudio === true) || selectedVariant
-          : selectedFromPrioritized || selectedVariant;
+          : unknownAudioCandidate &&
+            selectedFromPrioritized &&
+            selectedFromPrioritized.hasAudio === false
+          ? unknownAudioCandidate
+          : selectedFromPrioritized || prioritizedMp4[0] || selectedVariant;
+      if (splitHlsDetected && preferredSelected && preferredSelected.hasAudio !== true) {
+        throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+      }
+      if (
+        preferredSelected &&
+        preferredSelected.hasAudio === false &&
+        !hasAudioAlternative &&
+        !hasUnknownAudioCandidate &&
+        splitHlsDetected
+      ) {
+        throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+      }
+      if (
+        preferredSelected &&
+        preferredSelected.hasAudio === false &&
+        !hasAudioAlternative &&
+        !hasUnknownAudioCandidate
+      ) {
+        throw new Error(NO_AUDIO_TRACK_DETECTED_ERROR);
+      }
       return downloadOneVariant(preferredSelected, filename);
     }
 
@@ -246,6 +288,31 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
   const prioritizedMp4 = await prioritizeMp4VariantsForAudio(
     variants.filter((item) => item.kind === "mp4")
   );
+  const splitHlsDetected = prioritizedMp4.some(
+    (item) => item && item.splitHlsDetected
+  );
+  const hasMp4WithAudio = prioritizedMp4.some((item) => item.hasAudio === true);
+  const hasUnknownAudioCandidate = prioritizedMp4.some(
+    (item) => item.hasAudio === null
+  );
+  if (splitHlsDetected) {
+    const definiteAudio = prioritizedMp4.find((item) => item.hasAudio === true);
+    if (!definiteAudio) {
+      throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+    }
+    return downloadOneVariant(definiteAudio, filename);
+  }
+  if (
+    prioritizedMp4.length &&
+    !hasMp4WithAudio &&
+    !hasUnknownAudioCandidate &&
+    splitHlsDetected
+  ) {
+    throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+  }
+  if (prioritizedMp4.length && !hasMp4WithAudio && !hasUnknownAudioCandidate) {
+    throw new Error(NO_AUDIO_TRACK_DETECTED_ERROR);
+  }
   for (const variant of prioritizedMp4) {
     try {
       return await downloadOneVariant(variant, filename);
@@ -289,9 +356,24 @@ async function downloadOneVariant(variant, filename) {
       saveAs: false,
       conflictAction: "uniquify"
     });
+    const audioDetected =
+      variant.hasAudio === true
+        ? true
+        : variant.hasAudio === false
+        ? false
+        : null;
+    console.info("[XVD] Saved MP4", {
+      filename,
+      url: variant.url,
+      label: variant.label || "",
+      audioDetected
+    });
     return {
       mode: "mp4",
-      audioIncluded: variant.hasAudio !== false
+      audioIncluded: variant.hasAudio !== false,
+      audioDetected,
+      label: variant.label || "",
+      sourceUrl: variant.url
     };
   }
 
@@ -308,7 +390,19 @@ async function downloadOneVariant(variant, filename) {
       saveAs: false,
       conflictAction: "uniquify"
     });
-    return { mode: "hls", audioIncluded: !variant.requiresAudioMux };
+    console.info("[XVD] Saved HLS fallback", {
+      filename,
+      playlistUrl: variant.playlistUrl,
+      label: variant.label || "",
+      requiresAudioMux: Boolean(variant.requiresAudioMux)
+    });
+    return {
+      mode: "hls",
+      audioIncluded: !variant.requiresAudioMux,
+      audioDetected: variant.requiresAudioMux ? false : null,
+      label: variant.label || "",
+      sourceUrl: variant.playlistUrl
+    };
   }
 
   throw new Error("Unknown variant type.");
@@ -412,10 +506,31 @@ function normalizeVideoTwimgUrl(rawUrl) {
   return stripHash(withHttps);
 }
 
+function extractVideoTwimgUrlsFromText(text) {
+  if (typeof text !== "string" || !text) {
+    return [];
+  }
+
+  const normalizedText = text.replace(/\\\//g, "/");
+  const regex = /https?:\/\/video\.twimg\.com\/[^\s"'\\<>()]+/gi;
+  const found = [];
+  let match;
+
+  while ((match = regex.exec(normalizedText))) {
+    const normalizedUrl = normalizeVideoTwimgUrl(match[0]);
+    if (normalizedUrl) {
+      found.push(normalizedUrl);
+    }
+  }
+
+  return Array.from(new Set(found));
+}
+
 function collectMp4Candidates(root, source = "observed") {
   const candidates = [];
   const stack = [root];
   const seen = new Set();
+  const parsedStringPayloads = new Set();
 
   while (stack.length) {
     const node = stack.pop();
@@ -424,9 +539,31 @@ function collectMp4Candidates(root, source = "observed") {
     }
 
     if (typeof node === "string") {
-      const normalizedUrl = normalizeVideoTwimgUrl(node);
-      if (normalizedUrl && MP4_RE.test(normalizedUrl)) {
-        candidates.push(buildCandidate(normalizedUrl, 0, 0, source));
+      const text = node.trim();
+      if (!text) {
+        continue;
+      }
+
+      const extractedUrls = extractVideoTwimgUrlsFromText(text);
+      for (const normalizedUrl of extractedUrls) {
+        if (MP4_RE.test(normalizedUrl)) {
+          candidates.push(buildCandidate(normalizedUrl, 0, 0, source));
+        }
+      }
+
+      const looksLikeJsonPayload =
+        (text.startsWith("{") || text.startsWith("[")) &&
+        text.length <= 900_000;
+      if (looksLikeJsonPayload && !parsedStringPayloads.has(text)) {
+        parsedStringPayloads.add(text);
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === "object") {
+            stack.push(parsed);
+          }
+        } catch (_error) {
+          // Ignore non-JSON string payloads.
+        }
       }
       continue;
     }
@@ -446,7 +583,9 @@ function collectMp4Candidates(root, source = "observed") {
       continue;
     }
 
+    let hasHlsSiblingInNode = false;
     if (Array.isArray(node.variants)) {
+      const normalizedVariants = [];
       for (const variant of node.variants) {
         if (!variant || typeof variant !== "object") {
           continue;
@@ -459,22 +598,37 @@ function collectMp4Candidates(root, source = "observed") {
             ? variant.src
             : "";
         const normalizedUrl = normalizeVideoTwimgUrl(rawUrl);
-        if (!normalizedUrl || !MP4_RE.test(normalizedUrl)) {
+        if (!normalizedUrl) {
           continue;
         }
+        normalizedVariants.push({
+          url: normalizedUrl,
+          bitrate: variant.bitrate || 0,
+          contentType: String(
+            variant.content_type || variant.contentType || variant.type || ""
+          ).toLowerCase()
+        });
+      }
 
-        const contentType = String(
-          variant.content_type || variant.contentType || variant.type || ""
-        ).toLowerCase();
+      hasHlsSiblingInNode = normalizedVariants.some((variant) =>
+        M3U8_RE.test(variant.url)
+      );
+
+      for (const variant of normalizedVariants) {
+        if (!MP4_RE.test(variant.url)) {
+          continue;
+        }
         if (
-          contentType &&
-          contentType !== "video/mp4" &&
-          contentType !== "application/octet-stream"
+          variant.contentType &&
+          variant.contentType !== "video/mp4" &&
+          variant.contentType !== "application/octet-stream"
         ) {
           continue;
         }
         candidates.push(
-          buildCandidate(normalizedUrl, variant.bitrate || 0, 0, source)
+          buildCandidate(variant.url, variant.bitrate, 0, source, {
+            hasHlsSibling: hasHlsSiblingInNode
+          })
         );
       }
     }
@@ -488,12 +642,17 @@ function collectMp4Candidates(root, source = "observed") {
     const normalizedDirectUrl = normalizeVideoTwimgUrl(directUrl);
     if (normalizedDirectUrl && MP4_RE.test(normalizedDirectUrl)) {
       candidates.push(
-        buildCandidate(normalizedDirectUrl, node.bitrate || 0, 0, source)
+        buildCandidate(normalizedDirectUrl, node.bitrate || 0, 0, source, {
+          hasHlsSibling: hasHlsSiblingInNode
+        })
       );
     }
 
     for (const value of Object.values(node)) {
-      if (value && typeof value === "object") {
+      if (value === null || value === undefined) {
+        continue;
+      }
+      if (typeof value === "object" || typeof value === "string") {
         stack.push(value);
       }
     }
@@ -665,11 +824,12 @@ function pruneObservedMedia() {
   }
 }
 
-function buildCandidate(url, bitrate = 0, seenAt = 0, source = "observed") {
+function buildCandidate(url, bitrate = 0, seenAt = 0, source = "observed", options = {}) {
   const { width, height } = parseResolutionFromText(url);
   const isAudio = AUDIO_TRACK_RE.test(url);
   const isInit = INIT_SEGMENT_PATH_RE.test(url);
   const isGifLike = /\/tweet_video\//i.test(url);
+  const hasHlsSibling = Boolean(options.hasHlsSibling);
 
   return {
     url,
@@ -681,7 +841,8 @@ function buildCandidate(url, bitrate = 0, seenAt = 0, source = "observed") {
     isAudio,
     isInit,
     isGifLike,
-    isLikelyDirectVideo: isLikelyDirectVideoMp4(url)
+    isLikelyDirectVideo: isLikelyDirectVideoMp4(url),
+    hasHlsSibling
   };
 }
 
@@ -721,7 +882,8 @@ function toDirectMp4Variants(candidates) {
       bitrate: candidate.bitrate || 0,
       mediaKind: candidate.isGifLike ? "gif" : "video",
       label: formatVariantLabel(candidate.width, candidate.height),
-      score: rankCandidate(candidate)
+      score: rankCandidate(candidate),
+      splitHlsDetected: Boolean(candidate.hasHlsSibling)
     };
     const existing = byUrl.get(variant.url);
     if (!existing || variant.score > existing.score) {
@@ -768,7 +930,6 @@ async function resolveHlsVariants(playlistUrls) {
     if (!width || !height) {
       continue;
     }
-    const likelyVideoOnly = /\/vid\//i.test(playlistUrl);
     fallback.push({
       kind: "hls",
       playlistUrl,
@@ -777,7 +938,8 @@ async function resolveHlsVariants(playlistUrls) {
       bandwidth: 0,
       audioPlaylistUrl: "",
       hasAudioCodec: false,
-      requiresAudioMux: likelyVideoOnly,
+      // Resolution-specific fallback playlists are usually video-only on X.
+      requiresAudioMux: true,
       label: formatVariantLabel(width, height)
     });
   }
@@ -854,19 +1016,22 @@ function parseMasterPlaylist(text, masterUrl) {
   const audioByGroup = new Map();
   const variants = [];
 
+  // First pass: collect all declared audio groups, regardless of ordering.
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (line.startsWith("#EXT-X-MEDIA:") && line.includes("TYPE=AUDIO")) {
       const attrs = parseHlsAttributes(line.slice("#EXT-X-MEDIA:".length));
-      if (attrs["GROUP-ID"] && attrs.URI) {
+      if (attrs["GROUP-ID"]) {
         audioByGroup.set(
           attrs["GROUP-ID"],
-          toAbsoluteUrl(attrs.URI, masterUrl)
+          attrs.URI ? toAbsoluteUrl(attrs.URI, masterUrl) : ""
         );
       }
-      continue;
     }
+  }
 
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (!line.startsWith("#EXT-X-STREAM-INF:")) {
       continue;
     }
@@ -893,7 +1058,7 @@ function parseMasterPlaylist(text, masterUrl) {
     const audioPlaylistUrl = audioByGroup.get(audioGroup) || "";
     const codecs = String(attrs.CODECS || "").toLowerCase();
     const hasAudioCodec = /(?:mp4a|aac|ac-3|ec-3|opus|vorbis)/i.test(codecs);
-    const requiresAudioMux = Boolean(audioGroup && audioPlaylistUrl);
+    const requiresAudioMux = Boolean(audioGroup) || !hasAudioCodec;
 
     variants.push({
       kind: "hls",
@@ -1329,8 +1494,8 @@ async function prioritizeMp4VariantsForAudio(mp4Variants) {
   }
 
   enriched.sort((a, b) => {
-    const aAudio = a.hasAudio === true ? 1 : 0;
-    const bAudio = b.hasAudio === true ? 1 : 0;
+    const aAudio = getAudioProbeRank(a.hasAudio);
+    const bAudio = getAudioProbeRank(b.hasAudio);
     if (bAudio !== aAudio) {
       return bAudio - aAudio;
     }
@@ -1338,6 +1503,16 @@ async function prioritizeMp4VariantsForAudio(mp4Variants) {
   });
 
   return enriched;
+}
+
+function getAudioProbeRank(hasAudio) {
+  if (hasAudio === true) {
+    return 2;
+  }
+  if (hasAudio === null) {
+    return 1;
+  }
+  return 0;
 }
 
 async function probeMp4HasAudioTrack(url) {
@@ -1358,8 +1533,7 @@ async function probeMp4HasAudioTrack(url) {
       FETCH_TIMEOUT_MS
     );
     if (!firstChunkResponse.ok) {
-      setCachedMp4AudioProbe(url, false);
-      return false;
+      return null;
     }
 
     const totalBytes = extractTotalBytes(
@@ -1367,74 +1541,254 @@ async function probeMp4HasAudioTrack(url) {
       firstChunkResponse.headers.get("content-length")
     );
     const firstChunk = new Uint8Array(await firstChunkResponse.arrayBuffer());
+    let inspectedStructureCount = 0;
 
-    let hasAudio = looksLikeMp4AudioTrack(firstChunk);
-    if (!hasAudio && totalBytes > MP4_AUDIO_PROBE_RANGE_SIZE * 2) {
+    const firstInspection = inspectMp4ChunkForAudioTrack(firstChunk);
+    if (firstInspection.inspectedStructure) {
+      inspectedStructureCount += 1;
+    }
+    if (firstInspection.hasAudio) {
+      setCachedMp4AudioProbe(url, true);
+      return true;
+    }
+
+    if (totalBytes > MP4_AUDIO_PROBE_RANGE_SIZE * 2) {
       const start = Math.max(0, totalBytes - MP4_AUDIO_PROBE_RANGE_SIZE);
-      const tailResponse = await fetchWithTimeout(
-        url,
-        {
-          method: "GET",
-          headers: { Range: `bytes=${start}-${totalBytes - 1}` },
-          cache: "no-store",
-          credentials: "omit"
-        },
-        FETCH_TIMEOUT_MS
-      );
+      try {
+        const tailResponse = await fetchWithTimeout(
+          url,
+          {
+            method: "GET",
+            headers: { Range: `bytes=${start}-${totalBytes - 1}` },
+            cache: "no-store",
+            credentials: "omit"
+          },
+          FETCH_TIMEOUT_MS
+        );
 
-      if (tailResponse.ok) {
-        const tailChunk = new Uint8Array(await tailResponse.arrayBuffer());
-        hasAudio = looksLikeMp4AudioTrack(tailChunk);
+        if (tailResponse.ok) {
+          const tailChunk = new Uint8Array(await tailResponse.arrayBuffer());
+          const tailInspection = inspectMp4ChunkForAudioTrack(tailChunk);
+          if (tailInspection.inspectedStructure) {
+            inspectedStructureCount += 1;
+          }
+          if (tailInspection.hasAudio) {
+            setCachedMp4AudioProbe(url, true);
+            return true;
+          }
+        }
+      } catch (_error) {
+        // Keep probe as unknown when tail request fails.
       }
     }
 
-    setCachedMp4AudioProbe(url, hasAudio);
-    return hasAudio;
+    if (totalBytes > MP4_AUDIO_PROBE_RANGE_SIZE * 4) {
+      const middleStart = Math.max(
+        0,
+        Math.floor(totalBytes / 2) - Math.floor(MP4_AUDIO_PROBE_RANGE_SIZE / 2)
+      );
+      const middleEnd = Math.min(
+        totalBytes - 1,
+        middleStart + MP4_AUDIO_PROBE_RANGE_SIZE - 1
+      );
+      try {
+        const middleResponse = await fetchWithTimeout(
+          url,
+          {
+            method: "GET",
+            headers: { Range: `bytes=${middleStart}-${middleEnd}` },
+            cache: "no-store",
+            credentials: "omit"
+          },
+          FETCH_TIMEOUT_MS
+        );
+        if (middleResponse.ok) {
+          const middleChunk = new Uint8Array(await middleResponse.arrayBuffer());
+          const middleInspection = inspectMp4ChunkForAudioTrack(middleChunk);
+          if (middleInspection.inspectedStructure) {
+            inspectedStructureCount += 1;
+          }
+          if (middleInspection.hasAudio) {
+            setCachedMp4AudioProbe(url, true);
+            return true;
+          }
+        }
+      } catch (_error) {
+        // Keep probe as unknown when middle request fails.
+      }
+    }
+
+    // If the file is smaller than our first probe range, we effectively inspected all bytes.
+    if (totalBytes > 0 && totalBytes <= MP4_AUDIO_PROBE_RANGE_SIZE) {
+      setCachedMp4AudioProbe(url, false);
+      return false;
+    }
+
+    if (inspectedStructureCount > 0) {
+      setCachedMp4AudioProbe(url, false);
+      return false;
+    }
+
+    return null;
   } catch (_error) {
-    setCachedMp4AudioProbe(url, false);
-    return false;
+    return null;
   }
 }
 
-function looksLikeMp4AudioTrack(bytes) {
+function inspectMp4ChunkForAudioTrack(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 16) {
-    return false;
+    return { hasAudio: false, inspectedStructure: false };
   }
 
+  const result = {
+    hasAudio: false,
+    inspectedStructure: false
+  };
+  scanMp4BoxesForAudio(bytes, 0, bytes.length, result, 0, "");
+  return result;
+}
+
+function scanMp4BoxesForAudio(bytes, start, end, result, depth, path) {
+  if (depth > 14) {
+    return;
+  }
+
+  let offset = start;
+  while (offset + 8 <= end) {
+    const size32 = readU32(bytes, offset);
+    const type = readAscii4(bytes, offset + 4);
+    if (!type) {
+      return;
+    }
+
+    let headerSize = 8;
+    let boxSize = size32;
+
+    if (size32 === 1) {
+      if (offset + 16 > end) {
+        return;
+      }
+      boxSize = readU64Safe(bytes, offset + 8);
+      headerSize = 16;
+      if (!(boxSize > 0)) {
+        return;
+      }
+    } else if (size32 === 0) {
+      boxSize = end - offset;
+    }
+
+    if (boxSize < headerSize) {
+      return;
+    }
+
+    const boxEnd = offset + boxSize;
+    if (boxEnd > end) {
+      // Partial box in this chunk.
+      return;
+    }
+
+    const payloadStart = offset + headerSize;
+    const payloadEnd = boxEnd;
+    const nextPath = path ? `${path}/${type}` : type;
+    const isTrackHandler = isTrackMediaHandlerPath(path);
+
+    if (type === "hdlr") {
+      const handlerType = readAscii4(bytes, payloadStart + 8);
+      if (handlerType && isTrackHandler) {
+        result.inspectedStructure = true;
+      }
+      if (handlerType === "soun" && isTrackHandler) {
+        result.hasAudio = true;
+        return;
+      }
+    }
+
+    if (isMp4ContainerBox(type) && payloadEnd > payloadStart + 7) {
+      scanMp4BoxesForAudio(
+        bytes,
+        payloadStart,
+        payloadEnd,
+        result,
+        depth + 1,
+        nextPath
+      );
+      if (result.hasAudio) {
+        return;
+      }
+    }
+
+    offset = boxEnd;
+  }
+}
+
+function isTrackMediaHandlerPath(path) {
+  return typeof path === "string" && path.endsWith("moov/trak/mdia");
+}
+
+function isMp4ContainerBox(type) {
+  switch (type) {
+    case "moov":
+    case "trak":
+    case "mdia":
+    case "minf":
+    case "stbl":
+    case "edts":
+    case "dinf":
+    case "mvex":
+    case "moof":
+    case "traf":
+    case "mfra":
+    case "udta":
+    case "meta":
+    case "ilst":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function readU32(bytes, offset) {
+  if (offset + 4 > bytes.length) {
+    return 0;
+  }
   return (
-    hasAsciiToken(bytes, "soun") ||
-    hasAsciiToken(bytes, "mp4a") ||
-    hasAsciiToken(bytes, "ac-3") ||
-    hasAsciiToken(bytes, "ec-3") ||
-    hasAsciiToken(bytes, "opus")
+    (bytes[offset] * 0x1000000) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
   );
 }
 
-function hasAsciiToken(bytes, token) {
-  if (!(bytes instanceof Uint8Array) || typeof token !== "string" || !token) {
-    return false;
+function readU64Safe(bytes, offset) {
+  if (offset + 8 > bytes.length) {
+    return 0;
   }
-
-  const encoded = new TextEncoder().encode(token);
-  if (!encoded.length || bytes.length < encoded.length) {
-    return false;
+  const high = readU32(bytes, offset);
+  const low = readU32(bytes, offset + 4);
+  // Clamp to MAX_SAFE_INTEGER boundaries.
+  if (high > 0x1fffff) {
+    return 0;
   }
+  return high * 0x100000000 + low;
+}
 
-  const limit = bytes.length - encoded.length;
-  for (let i = 0; i <= limit; i += 1) {
-    let matched = true;
-    for (let j = 0; j < encoded.length; j += 1) {
-      if (bytes[i + j] !== encoded[j]) {
-        matched = false;
-        break;
-      }
-    }
-    if (matched) {
-      return true;
-    }
+function readAscii4(bytes, offset) {
+  if (offset + 4 > bytes.length) {
+    return "";
   }
-
-  return false;
+  const a = bytes[offset];
+  const b = bytes[offset + 1];
+  const c = bytes[offset + 2];
+  const d = bytes[offset + 3];
+  if (
+    a < 0x20 || a > 0x7e ||
+    b < 0x20 || b > 0x7e ||
+    c < 0x20 || c > 0x7e ||
+    d < 0x20 || d > 0x7e
+  ) {
+    return "";
+  }
+  return String.fromCharCode(a, b, c, d);
 }
 
 async function fetchTextWithTimeout(url, timeoutMs) {
@@ -1488,6 +1842,17 @@ function dedupeCandidates(candidates) {
     const existing = byUrl.get(candidate.url);
     if (!existing || rankCandidate(candidate) > rankCandidate(existing)) {
       byUrl.set(candidate.url, candidate);
+      continue;
+    }
+    if (
+      existing &&
+      candidate.hasHlsSibling &&
+      !existing.hasHlsSibling
+    ) {
+      byUrl.set(candidate.url, {
+        ...existing,
+        hasHlsSibling: true
+      });
     }
   }
   return Array.from(byUrl.values());
@@ -1558,19 +1923,48 @@ function pickAudioIncludedVariant(variants) {
     return mp4WithAudio;
   }
 
-  const mp4Variant = variants.find(
-    (variant) => variant && variant.kind === "mp4" && variant.hasAudio !== false
-  );
-  if (mp4Variant) {
-    return mp4Variant;
-  }
-
   return (
     variants.find(
       (variant) =>
         variant && variant.kind === "hls" && !variant.requiresAudioMux
     ) || null
   );
+}
+
+function buildDownloadNote(result) {
+  if (!result || typeof result !== "object") {
+    return "Download started.";
+  }
+
+  const modeLabel = result.mode === "hls" ? "HLS" : "MP4";
+  const quality = typeof result.label === "string" && result.label.trim()
+    ? ` ${result.label.trim()}`
+    : "";
+  const audioText =
+    result.audioDetected === true
+      ? "audio detected"
+      : result.audioDetected === false
+      ? "no audio detected"
+      : result.audioIncluded === false
+      ? "no audio"
+      : "audio unknown";
+  const shortUrl = summarizeUrlForNote(result.sourceUrl);
+
+  return `Saved ${modeLabel}${quality} (${audioText})${shortUrl ? ` - ${shortUrl}` : ""}`;
+}
+
+function summarizeUrlForNote(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) {
+    return "";
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const path = parsed.pathname || "";
+    const parts = path.split("/").filter(Boolean);
+    return parts.slice(-3).join("/");
+  } catch (_error) {
+    return "";
+  }
 }
 
 function variantSortDesc(a, b) {

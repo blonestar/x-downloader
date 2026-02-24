@@ -97,6 +97,7 @@
   padding: 8px 10px;
   font-size: 12px;
   line-height: 1.2;
+  font-family: "Roboto Mono", "IBM Plex Mono", "SFMono-Regular", "Consolas", "Liberation Mono", monospace;
   cursor: pointer;
 }
 
