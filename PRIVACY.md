@@ -22,6 +22,12 @@ X Video Downloader (Minimal) does not collect personal data, does not sell data,
 - The extension does not persist personal data.
 - It uses in-memory caches only for temporary runtime optimization.
 
+## Legal usage notice
+
+- This extension does not grant any rights to copyrighted content.
+- Users are responsible for obtaining permission and complying with applicable laws and platform terms.
+- The extension is intended for lawful, authorized use only.
+
 ## Contact
 
 If published, add a public contact email here for policy inquiries.

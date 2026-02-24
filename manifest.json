@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "X Video Downloader (Minimal)",
-  "version": "0.1.0",
-  "description": "Minimal extension for downloading videos from X.com.",
+  "version": "0.2.0",
+  "description": "Download publicly accessible X.com videos you are authorized to save.",
   "permissions": [
     "downloads",
     "webRequest"
