@@ -355,10 +355,14 @@ async function triggerDownload(button, context, selectedVariant, player) {
 }
 
 function resolveContextForPlayer(player) {
-  const context = player.closest("article") || player.closest("[role='dialog']") || player;
-  const mediaId = extractMediaId(context);
+  const article = player.closest("article");
+  const dialog = player.closest("[role='dialog']");
+  const mediaId =
+    extractMediaId(player) ||
+    extractMediaId(article) ||
+    extractMediaId(dialog);
   return {
-    tweetId: extractTweetId(context),
+    tweetId: extractTweetId(player, article, dialog),
     mediaId,
     mediaHints: collectMediaHintsForPlayer(player, mediaId),
     playlistHints: collectPlaylistHints(mediaId)
@@ -455,6 +459,10 @@ function sleep(ms) {
 }
 
 function collectPlaylistHints(mediaId) {
+  if (!mediaId) {
+    return [];
+  }
+
   const hints = [];
   const ordered = Array.from(playlistHintSeenAt.entries()).sort(
     (a, b) => b[1] - a[1]
@@ -489,14 +497,20 @@ function collectMediaHintsForPlayer(player, mediaId) {
     }
   }
 
-  for (const url of collectRecentMediaHints(mediaId)) {
-    pushMediaHint(hints, url);
+  if (mediaId) {
+    for (const url of collectRecentMediaHints(mediaId)) {
+      pushMediaHint(hints, url);
+    }
   }
 
   return hints.slice(0, 40);
 }
 
 function collectRecentMediaHints(mediaId) {
+  if (!mediaId) {
+    return [];
+  }
+
   const hints = [];
   const ordered = Array.from(playlistHintSeenAt.entries()).sort(
     (a, b) => b[1] - a[1]
@@ -644,16 +658,20 @@ function setButtonStatus(button, status, title) {
   }, resetDelay);
 }
 
-function extractTweetId(scope) {
-  const fromScope = readTweetIdFromLinks(scope);
-  if (fromScope) {
-    return fromScope;
+function extractTweetId(player, article, dialog) {
+  const fromPlayer = readTweetIdFromLinks(player);
+  if (fromPlayer) {
+    return fromPlayer;
   }
 
-  const article = scope ? scope.closest("article") : null;
   const fromArticle = readTweetIdFromLinks(article);
   if (fromArticle) {
     return fromArticle;
+  }
+
+  const fromDialog = readTweetIdFromLinks(dialog);
+  if (fromDialog) {
+    return fromDialog;
   }
 
   const pathMatch = window.location.pathname.match(TWEET_ID_RE);
@@ -661,54 +679,86 @@ function extractTweetId(scope) {
 }
 
 function readTweetIdFromLinks(scope) {
-  if (!scope) {
+  if (!scope || typeof scope.querySelectorAll !== "function") {
     return "";
   }
+
+  const tweetIds = new Set();
   for (const link of scope.querySelectorAll("a[href*='/status/']")) {
     const match = link.getAttribute("href")?.match(TWEET_ID_RE);
     if (match) {
-      return match[1];
+      tweetIds.add(match[1]);
+      if (tweetIds.size > 1) {
+        return "";
+      }
     }
   }
-  return "";
+
+  const first = tweetIds.values().next();
+  return first.done ? "" : first.value;
 }
 
 function extractMediaId(scope) {
-  if (!scope) {
+  if (!scope || typeof scope.querySelectorAll !== "function") {
     return "";
   }
 
-  const urls = [];
+  const mediaIds = new Set();
+  if (
+    scope instanceof HTMLVideoElement ||
+    scope instanceof HTMLImageElement ||
+    scope instanceof HTMLSourceElement
+  ) {
+    pushMediaIdFromUrl(mediaIds, scope.currentSrc || "");
+    pushMediaIdFromUrl(mediaIds, scope.src || "");
+    pushMediaIdFromUrl(mediaIds, scope.getAttribute("src"));
+    pushMediaIdFromUrl(mediaIds, scope.getAttribute("poster"));
+  }
+  if (mediaIds.size > 1) {
+    return "";
+  }
+
   for (const node of scope.querySelectorAll("video, img, source")) {
     if (node instanceof HTMLVideoElement) {
       if (node.currentSrc) {
-        urls.push(node.currentSrc);
+        pushMediaIdFromUrl(mediaIds, node.currentSrc);
       }
       if (node.src) {
-        urls.push(node.src);
+        pushMediaIdFromUrl(mediaIds, node.src);
       }
     }
     const src = node.getAttribute("src");
     const poster = node.getAttribute("poster");
     if (src) {
-      urls.push(src);
+      pushMediaIdFromUrl(mediaIds, src);
     }
     if (poster) {
-      urls.push(poster);
+      pushMediaIdFromUrl(mediaIds, poster);
+    }
+
+    if (mediaIds.size > 1) {
+      return "";
     }
   }
 
-  for (const url of urls) {
-    const raw = String(url);
-    const numericMatch = raw.match(NUMERIC_MEDIA_ID_RE);
-    if (numericMatch) {
-      return numericMatch[1];
-    }
-    const tweetVideoMatch = raw.match(TWEET_VIDEO_MEDIA_ID_RE);
-    if (tweetVideoMatch) {
-      return tweetVideoMatch[1];
-    }
+  const first = mediaIds.values().next();
+  return first.done ? "" : first.value;
+}
+
+function pushMediaIdFromUrl(mediaIds, rawUrl) {
+  if (!rawUrl) {
+    return;
   }
 
-  return "";
+  const value = String(rawUrl);
+  const numericMatch = value.match(NUMERIC_MEDIA_ID_RE);
+  if (numericMatch) {
+    mediaIds.add(numericMatch[1]);
+    return;
+  }
+
+  const tweetVideoMatch = value.match(TWEET_VIDEO_MEDIA_ID_RE);
+  if (tweetVideoMatch) {
+    mediaIds.add(tweetVideoMatch[1]);
+  }
 }

@@ -193,8 +193,6 @@ async function collectDownloadVariants(tweetId, mediaId) {
     const key = variant.width && variant.height ? `${variant.width}x${variant.height}` : "";
     if (!byResolution.has(key)) {
       byResolution.set(key, mp4Variant);
-    } else if (mp4Variant.kind === "mp4") {
-      byResolution.set(key, mp4Variant);
     }
   }
 
@@ -229,6 +227,10 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
       const splitHlsDetected = prioritizedMp4.some(
         (item) => item && item.splitHlsDetected
       );
+      const safeSplitFallback = pickPreferredAudioSafeVariant(
+        prioritizedMp4,
+        variants
+      );
       const hasUnknownAudioCandidate = prioritizedMp4.some(
         (item) => item.hasAudio === null
       );
@@ -247,16 +249,13 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
             selectedFromPrioritized.hasAudio === false
           ? unknownAudioCandidate
           : selectedFromPrioritized || prioritizedMp4[0] || selectedVariant;
-      if (splitHlsDetected && preferredSelected && preferredSelected.hasAudio !== true) {
-        throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
-      }
-      if (
-        preferredSelected &&
-        preferredSelected.hasAudio === false &&
-        !hasAudioAlternative &&
-        !hasUnknownAudioCandidate &&
-        splitHlsDetected
-      ) {
+      if (splitHlsDetected) {
+        if (preferredSelected && preferredSelected.hasAudio === true) {
+          return downloadOneVariant(preferredSelected, filename);
+        }
+        if (safeSplitFallback) {
+          return downloadOneVariant(safeSplitFallback, filename);
+        }
         throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
       }
       if (
@@ -291,23 +290,15 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
   const splitHlsDetected = prioritizedMp4.some(
     (item) => item && item.splitHlsDetected
   );
+  const safeSplitFallback = pickPreferredAudioSafeVariant(prioritizedMp4, variants);
   const hasMp4WithAudio = prioritizedMp4.some((item) => item.hasAudio === true);
   const hasUnknownAudioCandidate = prioritizedMp4.some(
     (item) => item.hasAudio === null
   );
   if (splitHlsDetected) {
-    const definiteAudio = prioritizedMp4.find((item) => item.hasAudio === true);
-    if (!definiteAudio) {
-      throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+    if (safeSplitFallback) {
+      return downloadOneVariant(safeSplitFallback, filename);
     }
-    return downloadOneVariant(definiteAudio, filename);
-  }
-  if (
-    prioritizedMp4.length &&
-    !hasMp4WithAudio &&
-    !hasUnknownAudioCandidate &&
-    splitHlsDetected
-  ) {
     throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
   }
   if (prioritizedMp4.length && !hasMp4WithAudio && !hasUnknownAudioCandidate) {
@@ -1929,6 +1920,15 @@ function pickAudioIncludedVariant(variants) {
         variant && variant.kind === "hls" && !variant.requiresAudioMux
     ) || null
   );
+}
+
+function pickPreferredAudioSafeVariant(prioritizedMp4, variants) {
+  const mp4WithAudio = pickAudioIncludedVariant(prioritizedMp4);
+  if (mp4WithAudio) {
+    return mp4WithAudio;
+  }
+
+  return pickAudioIncludedVariant(variants);
 }
 
 function buildDownloadNote(result) {
