@@ -36,8 +36,6 @@ const AUDIO_TRACK_RE = /\/aud\//i;
 const CONTENT_RANGE_TOTAL_RE = /\/(\d+)\s*$/;
 const SPLIT_STREAM_MERGE_REQUIRED_ERROR =
   "This post uses separate video and audio streams on X. Browser-only mode cannot save a single file with sound yet.";
-const NO_AUDIO_TRACK_DETECTED_ERROR =
-  "No audio track was detected in the currently available direct MP4 streams for this post.";
 
 // mediaId -> { mp4ByUrl: Map<string, Candidate>, playlists: Map<string, number> }
 const observedMedia = new Map();
@@ -156,6 +154,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       sendResponse({ ok: false, error: "Unknown action." });
     } catch (error) {
+      console.error("[XVD] background action failed", {
+        action: message.action,
+        tweetId: message.tweetId || "",
+        mediaId: message.mediaId || "",
+        error: error instanceof Error ? error.message : String(error)
+      });
       sendResponse({
         ok: false,
         error: error instanceof Error ? error.message : String(error)
@@ -170,7 +174,7 @@ async function collectDownloadVariants(tweetId, mediaId) {
   const mp4Candidates = await resolveMp4Candidates(tweetId, mediaId);
   const directMp4Variants = toDirectMp4Variants(mp4Candidates);
 
-  const playlistUrls = getObservedPlaylistUrls(mediaId, tweetId);
+  const playlistUrls = getObservedPlaylistUrls(mediaId || tweetId);
   const hlsVariants = await resolveHlsVariants(playlistUrls);
   const hasSplitHlsVariants = hlsVariants.some(
     (variant) => variant && variant.kind === "hls" && variant.requiresAudioMux
@@ -224,49 +228,38 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
     if (selectedVariant.kind === "mp4") {
       const mp4Variants = variants.filter((item) => item && item.kind === "mp4");
       const prioritizedMp4 = await prioritizeMp4VariantsForAudio(mp4Variants);
-      const splitHlsDetected = prioritizedMp4.some(
-        (item) => item && item.splitHlsDetected
+      const resolvedSelected = prioritizedMp4.find(
+        (item) =>
+          item &&
+          typeof item.url === "string" &&
+          item.url === selectedVariant.url
       );
-      const safeSplitFallback = pickPreferredAudioSafeVariant(
-        prioritizedMp4,
-        variants
+      const directTarget = resolvedSelected || selectedVariant;
+      const audioAlternative = prioritizedMp4.find(
+        (item) => item && item.hasAudio === true
       );
-      const hasUnknownAudioCandidate = prioritizedMp4.some(
-        (item) => item.hasAudio === null
-      );
-      const selectedFromPrioritized = prioritizedMp4.find(
-        (item) => item.url === selectedVariant.url
-      );
-      const hasAudioAlternative = prioritizedMp4.some((item) => item.hasAudio === true);
-      const unknownAudioCandidate = prioritizedMp4.find(
-        (item) => item.hasAudio === null
-      );
-      const preferredSelected =
-        hasAudioAlternative && selectedFromPrioritized && selectedFromPrioritized.hasAudio === false
-          ? prioritizedMp4.find((item) => item.hasAudio === true) || selectedVariant
-          : unknownAudioCandidate &&
-            selectedFromPrioritized &&
-            selectedFromPrioritized.hasAudio === false
-          ? unknownAudioCandidate
-          : selectedFromPrioritized || prioritizedMp4[0] || selectedVariant;
-      if (splitHlsDetected) {
-        if (preferredSelected && preferredSelected.hasAudio === true) {
-          return downloadOneVariant(preferredSelected, filename);
-        }
-        if (safeSplitFallback) {
+      const preferredTarget =
+        audioAlternative && directTarget.hasAudio !== true
+          ? audioAlternative
+          : directTarget;
+
+      try {
+        return await downloadOneVariant(preferredTarget, filename);
+      } catch (selectedError) {
+        const splitHlsDetected = prioritizedMp4.some(
+          (item) => item && item.splitHlsDetected
+        );
+        const safeSplitFallback = pickPreferredAudioSafeVariant(
+          prioritizedMp4,
+          variants
+        );
+
+        if (splitHlsDetected && safeSplitFallback) {
           return downloadOneVariant(safeSplitFallback, filename);
         }
-        throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
+
+        throw selectedError;
       }
-      if (
-        preferredSelected &&
-        preferredSelected.hasAudio === false &&
-        !hasAudioAlternative &&
-        !hasUnknownAudioCandidate
-      ) {
-        throw new Error(NO_AUDIO_TRACK_DETECTED_ERROR);
-      }
-      return downloadOneVariant(preferredSelected, filename);
     }
 
     const preferredSelected =
@@ -291,18 +284,8 @@ async function downloadWithVariants(variants, selectedVariant, filename) {
     (item) => item && item.splitHlsDetected
   );
   const safeSplitFallback = pickPreferredAudioSafeVariant(prioritizedMp4, variants);
-  const hasMp4WithAudio = prioritizedMp4.some((item) => item.hasAudio === true);
-  const hasUnknownAudioCandidate = prioritizedMp4.some(
-    (item) => item.hasAudio === null
-  );
-  if (splitHlsDetected) {
-    if (safeSplitFallback) {
-      return downloadOneVariant(safeSplitFallback, filename);
-    }
-    throw new Error(SPLIT_STREAM_MERGE_REQUIRED_ERROR);
-  }
-  if (prioritizedMp4.length && !hasMp4WithAudio && !hasUnknownAudioCandidate) {
-    throw new Error(NO_AUDIO_TRACK_DETECTED_ERROR);
+  if (splitHlsDetected && safeSplitFallback) {
+    return downloadOneVariant(safeSplitFallback, filename);
   }
   for (const variant of prioritizedMp4) {
     try {
@@ -337,9 +320,12 @@ async function downloadOneVariant(variant, filename) {
   }
 
   if (variant.kind === "mp4") {
-    const ok = await probeDirectMp4Url(variant.url);
-    if (!ok) {
-      throw new Error("Selected MP4 variant is not valid.");
+    const probeOk = await probeDirectMp4Url(variant.url);
+    if (!probeOk) {
+      console.warn("[XVD] MP4 probe failed, attempting download anyway", {
+        url: variant.url,
+        label: variant.label || ""
+      });
     }
     await chrome.downloads.download({
       url: variant.url,
@@ -385,12 +371,21 @@ async function downloadOneVariant(variant, filename) {
       filename,
       playlistUrl: variant.playlistUrl,
       label: variant.label || "",
-      requiresAudioMux: Boolean(variant.requiresAudioMux)
+      requiresAudioMux: Boolean(variant.requiresAudioMux),
+      hasAudioCodec: variant.hasAudioCodec
     });
+    const audioDetected =
+      variant.hasAudioCodec === true
+        ? true
+        : variant.hasAudioCodec === false
+        ? false
+        : variant.requiresAudioMux
+        ? false
+        : null;
     return {
       mode: "hls",
-      audioIncluded: !variant.requiresAudioMux,
-      audioDetected: variant.requiresAudioMux ? false : null,
+      audioIncluded: audioDetected !== false,
+      audioDetected,
       label: variant.label || "",
       sourceUrl: variant.playlistUrl
     };
@@ -407,16 +402,13 @@ async function resolveMp4Candidates(tweetId, mediaId) {
     all.push(...syndicationCandidates);
   }
 
-  if (mediaId) {
-    all.push(...getObservedCandidates(mediaId));
-  }
+  all.push(...getObservedCandidates(mediaId || tweetId));
 
-  // Fallback: mediaId in URL is sometimes the same as tweetId.
-  if (tweetId) {
-    all.push(...getObservedCandidates(tweetId));
-  }
-
-  return dedupeCandidates(all);
+  // Scope before grouping by resolution or looking for an alternative with audio.
+  const scoped = mediaId
+    ? all.filter((item) => extractMediaKeyFromVideoUrl(item.url) === mediaId)
+    : all;
+  return dedupeCandidates(scoped);
 }
 
 async function getCandidatesFromSyndication(tweetId) {
@@ -769,27 +761,13 @@ function getObservedCandidates(mediaId) {
   return Array.from(entry.mp4ByUrl.values());
 }
 
-function getObservedPlaylistUrls(mediaId, tweetId) {
-  const combined = new Map();
-
-  const fromMedia = mediaId ? observedMedia.get(mediaId) : null;
-  if (fromMedia) {
-    fromMedia.touchedAt = Date.now();
-    for (const [url, seenAt] of fromMedia.playlists.entries()) {
-      combined.set(url, seenAt);
-    }
+function getObservedPlaylistUrls(mediaId) {
+  const entry = observedMedia.get(mediaId);
+  if (!entry) {
+    return [];
   }
-
-  const fromTweet = tweetId ? observedMedia.get(tweetId) : null;
-  if (fromTweet) {
-    fromTweet.touchedAt = Date.now();
-    for (const [url, seenAt] of fromTweet.playlists.entries()) {
-      const existing = combined.get(url) || 0;
-      combined.set(url, Math.max(existing, seenAt));
-    }
-  }
-
-  return Array.from(combined.entries())
+  entry.touchedAt = Date.now();
+  return Array.from(entry.playlists.entries())
     .sort((a, b) => b[1] - a[1])
     .map((item) => item[0]);
 }
@@ -930,7 +908,7 @@ async function resolveHlsVariants(playlistUrls) {
       audioPlaylistUrl: "",
       hasAudioCodec: false,
       // Resolution-specific fallback playlists are usually video-only on X.
-      requiresAudioMux: true,
+      requiresAudioMux: false,
       label: formatVariantLabel(width, height)
     });
   }
@@ -1049,7 +1027,7 @@ function parseMasterPlaylist(text, masterUrl) {
     const audioPlaylistUrl = audioByGroup.get(audioGroup) || "";
     const codecs = String(attrs.CODECS || "").toLowerCase();
     const hasAudioCodec = /(?:mp4a|aac|ac-3|ec-3|opus|vorbis)/i.test(codecs);
-    const requiresAudioMux = Boolean(audioGroup) || !hasAudioCodec;
+    const requiresAudioMux = Boolean(audioGroup);
 
     variants.push({
       kind: "hls",
@@ -2031,6 +2009,8 @@ function sanitizeVariant(value) {
       height: Number.parseInt(value.height || 0, 10) || 0,
       label: typeof value.label === "string" ? value.label : "",
       requiresAudioMux: Boolean(value.requiresAudioMux),
+      hasAudioCodec:
+        typeof value.hasAudioCodec === "boolean" ? value.hasAudioCodec : undefined,
       mediaKind: "video"
     };
   }

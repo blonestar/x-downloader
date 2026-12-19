@@ -142,6 +142,16 @@
         continue;
       }
 
+      // Preserve attachment order before the stack traversal reverses it.
+      const media = node.legacy?.extended_entities?.media;
+      if (node.rest_id && Array.isArray(media)) {
+        const videos = media.filter((item) => item?.video_info?.variants?.length);
+        if (videos.length > 1) {
+          const urls = videos.map((item) => item.video_info.variants[0].url);
+          window.postMessage({ __xvd: "video_order", tweetId: node.rest_id, urls }, "*");
+        }
+      }
+
       for (const value of Object.values(node)) {
         stack.push(value);
       }
@@ -278,7 +288,7 @@
       let requestUrl = "";
       try {
         const req = args[0];
-        requestUrl = typeof req === "string" ? req : req && req.url;
+        requestUrl = req instanceof URL ? req.href : typeof req === "string" ? req : req && req.url;
         notify(requestUrl);
       } catch (_error) {
         // ignore
@@ -294,7 +304,7 @@
     XMLHttpRequest.prototype.open = function openWrapped(method, url, ...rest) {
       try {
         notify(url);
-        this.__xvdRequestUrl = typeof url === "string" ? url : "";
+        this.__xvdRequestUrl = url instanceof URL ? url.href : url;
         if (!this.__xvdGraphqlListenerAttached) {
           this.__xvdGraphqlListenerAttached = true;
           this.addEventListener("load", () => {
@@ -304,7 +314,11 @@
                 return;
               }
               const responseType = this.responseType || "";
-              if (responseType && responseType !== "text" && responseType !== "") {
+              if (responseType === "json") {
+                notifyFromPossiblyGraphqlObject(this.response);
+                return;
+              }
+              if (responseType && responseType !== "text") {
                 return;
               }
               tryNotifyFromGraphqlText(requestUrl, this.responseText || "");

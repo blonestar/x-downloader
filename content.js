@@ -9,6 +9,7 @@ const STATUS_RESET_MS = 1400;
 const VARIANT_CACHE_TTL_MS = 15000;
 const MAX_PLAYLIST_HINTS = 100;
 const MAX_MUTATION_SCAN_NODES = 40;
+const DEBUG_PREFIX = "[xvd]";
 const TWEET_ID_RE = /\/status\/(\d+)/i;
 const NUMERIC_MEDIA_ID_RE =
   /(?:ext_tw_video_thumb|amplify_video_thumb|ext_tw_video|amplify_video)\/(\d+)\//i;
@@ -18,14 +19,13 @@ const M3U8_HINT_RE = /\.m3u8(?:\?|$)/i;
 const MP4_HINT_RE = /\.mp4(?:\?|$)/i;
 
 let scanScheduled = false;
-let networkSnifferInjected = false;
 const pendingScanRoots = new Set();
 const playlistHintSeenAt = new Map();
+const videoOrderByTweet = new Map();
 
 start();
 
 function start() {
-  installNetworkSniffer();
   window.addEventListener("message", onNetworkHintMessage, false);
 
   scheduleScan(document);
@@ -214,6 +214,7 @@ function mountButton(player) {
 
     const context = resolveContextForPlayer(player);
     if (!context.tweetId && !context.mediaId && !context.mediaHints.length) {
+      debugMiss("missing_context", player, context);
       setButtonStatus(button, "error", "Cannot read tweet/video ID.");
       return;
     }
@@ -233,6 +234,7 @@ function mountButton(player) {
 
       if (!variants.length) {
         await warmupVideoPlayer(player);
+        refreshContextFromPlayer(context, player);
         state.fetchedAt = 0;
         variants = await getVariantsForContext(context, state, player, true);
       }
@@ -240,11 +242,13 @@ function mountButton(player) {
       // If only one variant is seen, warm up and refetch once to discover additional resolutions.
       if (variants.length === 1 && variants[0]) {
         await warmupVideoPlayer(player);
+        refreshContextFromPlayer(context, player);
         state.fetchedAt = 0;
         variants = await getVariantsForContext(context, state, player, true);
       }
 
       if (!variants.length) {
+        debugMiss("no_variants_after_retry", player, context);
         throw new Error("No variants found. Play the video briefly and try again.");
       }
 
@@ -284,8 +288,12 @@ function mountButton(player) {
 }
 
 async function getVariantsForContext(context, state, player, forceRefresh = false) {
+  refreshContextFromPlayer(context, player);
   context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
   context.playlistHints = collectPlaylistHints(context.mediaId);
+  if (context.ambiguous) {
+    return [];
+  }
   const key = `${context.tweetId}|${context.mediaId}`;
   const now = Date.now();
   if (
@@ -322,6 +330,11 @@ async function triggerDownload(button, context, selectedVariant, player) {
   button.classList.add("xvd-busy");
 
   try {
+    const selectedMediaId = context.mediaId;
+    refreshContextFromPlayer(context, player);
+    if (context.ambiguous || (selectedMediaId && selectedMediaId !== context.mediaId)) {
+      throw new Error("Video changed. Select the resolution again.");
+    }
     context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
     context.playlistHints = collectPlaylistHints(context.mediaId);
     const response = await chrome.runtime.sendMessage({
@@ -346,23 +359,57 @@ async function triggerDownload(button, context, selectedVariant, player) {
         response && response.error ? response.error : "Download failed."
       );
     }
-  } catch (_error) {
-    setButtonStatus(button, "error", "Extension communication error.");
+  } catch (error) {
+    const message =
+      error && typeof error === "object" && "message" in error && typeof error.message === "string"
+        ? error.message
+        : String(error || "Extension communication error.");
+    console.error(DEBUG_PREFIX, "download request failed", {
+      tweetId: context.tweetId,
+      mediaId: context.mediaId,
+      selectedVariant,
+      error: message
+    });
+    setButtonStatus(button, "error", message || "Extension communication error.");
   } finally {
     button.dataset.busy = "0";
     button.classList.remove("xvd-busy");
   }
 }
 
+function refreshContextFromPlayer(context, player) {
+  const current = resolveContextForPlayer(player);
+  context.ambiguous = current.ambiguous;
+  if (current.tweetId) {
+    context.tweetId = current.tweetId;
+  }
+  if (current.mediaId) {
+    context.mediaId = current.mediaId;
+  }
+}
+
 function resolveContextForPlayer(player) {
   const article = player.closest("article");
   const dialog = player.closest("[role='dialog']");
-  const mediaId =
-    extractMediaId(player) ||
-    extractMediaId(article) ||
-    extractMediaId(dialog);
+  const tweetId = extractTweetId(player, article, dialog);
+  let mediaId = extractMediaId(player);
+  let ambiguous = false;
+  if (!mediaId) {
+    const scope = article || dialog;
+    const players = scope ? Array.from(findVideoPlayersInRoot(scope)) : [];
+    if (players.length > 1) {
+      const ids = videoOrderByTweet.get(tweetId);
+      if (ids?.length === players.length) {
+        mediaId = ids[players.indexOf(player)] || "";
+      }
+      ambiguous = !mediaId;
+    } else {
+      mediaId = extractMediaId(scope);
+    }
+  }
   return {
-    tweetId: extractTweetId(player, article, dialog),
+    tweetId,
+    ambiguous,
     mediaId,
     mediaHints: collectMediaHintsForPlayer(player, mediaId),
     playlistHints: collectPlaylistHints(mediaId)
@@ -556,6 +603,20 @@ function onNetworkHintMessage(event) {
     return;
   }
   const data = event.data;
+  if (data?.__xvd === "video_order" && /^\d+$/.test(data.tweetId) && Array.isArray(data.urls)) {
+    const ids = data.urls.map((url) => {
+      const keys = new Set();
+      pushMediaIdFromUrl(keys, url);
+      return keys.values().next().value;
+    });
+    if (ids.every(Boolean) && new Set(ids).size === ids.length) {
+      videoOrderByTweet.set(data.tweetId, ids);
+      if (videoOrderByTweet.size > MAX_PLAYLIST_HINTS) {
+        videoOrderByTweet.delete(videoOrderByTweet.keys().next().value);
+      }
+    }
+    return;
+  }
   if (!data || data.__xvd !== "network_hint" || typeof data.url !== "string") {
     return;
   }
@@ -581,28 +642,6 @@ function trimPlaylistHintMap() {
   for (let i = 0; i < ordered.length - MAX_PLAYLIST_HINTS; i += 1) {
     playlistHintSeenAt.delete(ordered[i][0]);
   }
-}
-
-function installNetworkSniffer() {
-  if (networkSnifferInjected) {
-    return;
-  }
-  networkSnifferInjected = true;
-
-  const script = document.createElement("script");
-  script.src = chrome.runtime.getURL("page-sniffer.js");
-  script.async = false;
-  script.onload = () => {
-    script.remove();
-  };
-  script.onerror = () => {
-    script.remove();
-  };
-  const container = document.documentElement || document.head || document.body;
-  if (!container) {
-    return;
-  }
-  container.appendChild(script);
 }
 
 function createDownloadIcon() {
@@ -658,6 +697,37 @@ function setButtonStatus(button, status, title) {
   }, resetDelay);
 }
 
+function debugMiss(reason, player, context, extra = {}) {
+  try {
+    const article = player.closest("article");
+    const dialog = player.closest("[role='dialog']");
+    const payload = {
+      reason,
+      tweetId: context && context.tweetId ? context.tweetId : "",
+      mediaId: context && context.mediaId ? context.mediaId : "",
+      mediaHints:
+        context && Array.isArray(context.mediaHints) ? context.mediaHints.slice(0, 5) : [],
+      playlistHints:
+        context && Array.isArray(context.playlistHints)
+          ? context.playlistHints.slice(0, 5)
+          : [],
+      location: window.location.pathname,
+      hasArticle: Boolean(article),
+      hasDialog: Boolean(dialog),
+      articleTweetId: readTweetIdFromLinks(article),
+      dialogTweetId: readTweetIdFromLinks(dialog),
+      playerTweetId: readTweetIdFromLinks(player),
+      playerMediaId: extractMediaId(player),
+      articleMediaId: extractMediaId(article),
+      dialogMediaId: extractMediaId(dialog),
+      ...extra
+    };
+    console.warn(DEBUG_PREFIX, payload);
+  } catch (_error) {
+    // Ignore logging failures.
+  }
+}
+
 function extractTweetId(player, article, dialog) {
   const fromPlayer = readTweetIdFromLinks(player);
   if (fromPlayer) {
@@ -683,19 +753,52 @@ function readTweetIdFromLinks(scope) {
     return "";
   }
 
-  const tweetIds = new Set();
+  const fromTimestamp = readTweetIdFromTimestamp(scope);
+  if (fromTimestamp) {
+    return fromTimestamp;
+  }
+
+  const counts = new Map();
+  let firstSeenId = "";
+
   for (const link of scope.querySelectorAll("a[href*='/status/']")) {
     const match = link.getAttribute("href")?.match(TWEET_ID_RE);
-    if (match) {
-      tweetIds.add(match[1]);
-      if (tweetIds.size > 1) {
-        return "";
-      }
+    if (!match) {
+      continue;
+    }
+
+    const tweetId = match[1];
+    if (!firstSeenId) {
+      firstSeenId = tweetId;
+    }
+    counts.set(tweetId, (counts.get(tweetId) || 0) + 1);
+  }
+
+  if (!counts.size) {
+    return "";
+  }
+
+  if (counts.size === 1) {
+    return firstSeenId;
+  }
+
+  let bestId = firstSeenId;
+  let bestCount = counts.get(firstSeenId) || 0;
+
+  for (const [tweetId, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestId = tweetId;
+      bestCount = count;
     }
   }
 
-  const first = tweetIds.values().next();
-  return first.done ? "" : first.value;
+  return bestId;
+}
+
+function readTweetIdFromTimestamp(scope) {
+  const timestampLink = scope.querySelector("a[href*='/status/'] time")?.closest("a[href*='/status/']");
+  const match = timestampLink?.getAttribute("href")?.match(TWEET_ID_RE);
+  return match ? match[1] : "";
 }
 
 function extractMediaId(scope) {
