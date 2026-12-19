@@ -21,6 +21,7 @@ const MP4_HINT_RE = /\.mp4(?:\?|$)/i;
 let scanScheduled = false;
 const pendingScanRoots = new Set();
 const playlistHintSeenAt = new Map();
+const videoOrderByTweet = new Map();
 
 start();
 
@@ -290,6 +291,9 @@ async function getVariantsForContext(context, state, player, forceRefresh = fals
   refreshContextFromPlayer(context, player);
   context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
   context.playlistHints = collectPlaylistHints(context.mediaId);
+  if (context.ambiguous) {
+    return [];
+  }
   const key = `${context.tweetId}|${context.mediaId}`;
   const now = Date.now();
   if (
@@ -326,7 +330,11 @@ async function triggerDownload(button, context, selectedVariant, player) {
   button.classList.add("xvd-busy");
 
   try {
+    const selectedMediaId = context.mediaId;
     refreshContextFromPlayer(context, player);
+    if (context.ambiguous || (selectedMediaId && selectedMediaId !== context.mediaId)) {
+      throw new Error("Video changed. Select the resolution again.");
+    }
     context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
     context.playlistHints = collectPlaylistHints(context.mediaId);
     const response = await chrome.runtime.sendMessage({
@@ -371,6 +379,7 @@ async function triggerDownload(button, context, selectedVariant, player) {
 
 function refreshContextFromPlayer(context, player) {
   const current = resolveContextForPlayer(player);
+  context.ambiguous = current.ambiguous;
   if (current.tweetId) {
     context.tweetId = current.tweetId;
   }
@@ -382,12 +391,29 @@ function refreshContextFromPlayer(context, player) {
 function resolveContextForPlayer(player) {
   const article = player.closest("article");
   const dialog = player.closest("[role='dialog']");
-  const mediaId =
-    extractMediaId(player) ||
-    extractMediaId(article) ||
-    extractMediaId(dialog);
+  const tweetId = extractTweetId(player, article, dialog);
+  let mediaId = extractMediaId(player);
+  let ambiguous = false;
+  if (!mediaId) {
+    const scope = article || dialog;
+    const players = scope ? Array.from(scope.querySelectorAll(`.${HOST_CLASS}`)) : [];
+    const ids = videoOrderByTweet.get(tweetId);
+    if (players.length > 1) {
+      if (ids?.length === players.length) {
+        mediaId = ids[players.indexOf(player)] || "";
+      }
+    } else {
+      mediaId = extractMediaId(scope);
+      const route = window.location.pathname.match(/\/status\/(\d+)\/video\/(\d+)/);
+      if (!mediaId && dialog && route?.[1] === tweetId) {
+        mediaId = ids?.[Number(route[2]) - 1] || "";
+      }
+    }
+    ambiguous = !mediaId && (players.length > 1 || ids?.length > 1);
+  }
   return {
-    tweetId: extractTweetId(player, article, dialog),
+    tweetId,
+    ambiguous,
     mediaId,
     mediaHints: collectMediaHintsForPlayer(player, mediaId),
     playlistHints: collectPlaylistHints(mediaId)
@@ -581,6 +607,16 @@ function onNetworkHintMessage(event) {
     return;
   }
   const data = event.data;
+  if (data?.__xvd === "video_order" && /^\d+$/.test(data.tweetId) && Array.isArray(data.urls)) {
+    const ids = data.urls.map(mediaIdFromUrl);
+    if (ids.every(Boolean) && new Set(ids).size === ids.length) {
+      videoOrderByTweet.set(data.tweetId, ids);
+      if (videoOrderByTweet.size > MAX_PLAYLIST_HINTS) {
+        videoOrderByTweet.delete(videoOrderByTweet.keys().next().value);
+      }
+    }
+    return;
+  }
   if (!data || data.__xvd !== "network_hint" || typeof data.url !== "string") {
     return;
   }
@@ -812,20 +848,14 @@ function extractMediaId(scope) {
   return first.done ? "" : first.value;
 }
 
+function mediaIdFromUrl(rawUrl) {
+  const value = String(rawUrl || "");
+  return value.match(NUMERIC_MEDIA_ID_RE)?.[1] || value.match(TWEET_VIDEO_MEDIA_ID_RE)?.[1] || "";
+}
+
 function pushMediaIdFromUrl(mediaIds, rawUrl) {
-  if (!rawUrl) {
-    return;
-  }
-
-  const value = String(rawUrl);
-  const numericMatch = value.match(NUMERIC_MEDIA_ID_RE);
-  if (numericMatch) {
-    mediaIds.add(numericMatch[1]);
-    return;
-  }
-
-  const tweetVideoMatch = value.match(TWEET_VIDEO_MEDIA_ID_RE);
-  if (tweetVideoMatch) {
-    mediaIds.add(tweetVideoMatch[1]);
+  const id = mediaIdFromUrl(rawUrl);
+  if (id) {
+    mediaIds.add(id);
   }
 }

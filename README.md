@@ -27,7 +27,7 @@ Current version: `v0.2.0`
 
 1. Open `https://x.com`.
 2. Find a post with video.
-3. Click the download icon in the top-right corner of the player.
+3. Click the download icon in the top-right corner of the player. For posts with multiple videos, use the icon on each video you want to save.
 
 If it fails on first click, play the video for 1-2 seconds and try again.
 
