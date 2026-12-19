@@ -19,14 +19,12 @@ const M3U8_HINT_RE = /\.m3u8(?:\?|$)/i;
 const MP4_HINT_RE = /\.mp4(?:\?|$)/i;
 
 let scanScheduled = false;
-let networkSnifferInjected = false;
 const pendingScanRoots = new Set();
 const playlistHintSeenAt = new Map();
 
 start();
 
 function start() {
-  installNetworkSniffer();
   window.addEventListener("message", onNetworkHintMessage, false);
 
   scheduleScan(document);
@@ -608,28 +606,6 @@ function trimPlaylistHintMap() {
   for (let i = 0; i < ordered.length - MAX_PLAYLIST_HINTS; i += 1) {
     playlistHintSeenAt.delete(ordered[i][0]);
   }
-}
-
-function installNetworkSniffer() {
-  if (networkSnifferInjected) {
-    return;
-  }
-  networkSnifferInjected = true;
-
-  const script = document.createElement("script");
-  script.src = chrome.runtime.getURL("page-sniffer.js");
-  script.async = false;
-  script.onload = () => {
-    script.remove();
-  };
-  script.onerror = () => {
-    script.remove();
-  };
-  const container = document.documentElement || document.head || document.body;
-  if (!container) {
-    return;
-  }
-  container.appendChild(script);
 }
 
 function createDownloadIcon() {
