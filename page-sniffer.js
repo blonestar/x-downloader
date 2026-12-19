@@ -278,7 +278,7 @@
       let requestUrl = "";
       try {
         const req = args[0];
-        requestUrl = typeof req === "string" ? req : req && req.url;
+        requestUrl = req instanceof URL ? req.href : typeof req === "string" ? req : req && req.url;
         notify(requestUrl);
       } catch (_error) {
         // ignore
@@ -294,7 +294,7 @@
     XMLHttpRequest.prototype.open = function openWrapped(method, url, ...rest) {
       try {
         notify(url);
-        this.__xvdRequestUrl = typeof url === "string" ? url : "";
+        this.__xvdRequestUrl = url instanceof URL ? url.href : url;
         if (!this.__xvdGraphqlListenerAttached) {
           this.__xvdGraphqlListenerAttached = true;
           this.addEventListener("load", () => {
@@ -304,7 +304,11 @@
                 return;
               }
               const responseType = this.responseType || "";
-              if (responseType && responseType !== "text" && responseType !== "") {
+              if (responseType === "json") {
+                notifyFromPossiblyGraphqlObject(this.response);
+                return;
+              }
+              if (responseType && responseType !== "text") {
                 return;
               }
               tryNotifyFromGraphqlText(requestUrl, this.responseText || "");
