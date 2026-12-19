@@ -174,7 +174,7 @@ async function collectDownloadVariants(tweetId, mediaId) {
   const mp4Candidates = await resolveMp4Candidates(tweetId, mediaId);
   const directMp4Variants = toDirectMp4Variants(mp4Candidates);
 
-  const playlistUrls = getObservedPlaylistUrls(mediaId, tweetId);
+  const playlistUrls = getObservedPlaylistUrls(mediaId || tweetId);
   const hlsVariants = await resolveHlsVariants(playlistUrls);
   const hasSplitHlsVariants = hlsVariants.some(
     (variant) => variant && variant.kind === "hls" && variant.requiresAudioMux
@@ -402,16 +402,13 @@ async function resolveMp4Candidates(tweetId, mediaId) {
     all.push(...syndicationCandidates);
   }
 
-  if (mediaId) {
-    all.push(...getObservedCandidates(mediaId));
-  }
+  all.push(...getObservedCandidates(mediaId || tweetId));
 
-  // Fallback: mediaId in URL is sometimes the same as tweetId.
-  if (tweetId) {
-    all.push(...getObservedCandidates(tweetId));
-  }
-
-  return dedupeCandidates(all);
+  // Scope before grouping by resolution or looking for an alternative with audio.
+  const scoped = mediaId
+    ? all.filter((item) => extractMediaKeyFromVideoUrl(item.url) === mediaId)
+    : all;
+  return dedupeCandidates(scoped);
 }
 
 async function getCandidatesFromSyndication(tweetId) {
@@ -764,27 +761,13 @@ function getObservedCandidates(mediaId) {
   return Array.from(entry.mp4ByUrl.values());
 }
 
-function getObservedPlaylistUrls(mediaId, tweetId) {
-  const combined = new Map();
-
-  const fromMedia = mediaId ? observedMedia.get(mediaId) : null;
-  if (fromMedia) {
-    fromMedia.touchedAt = Date.now();
-    for (const [url, seenAt] of fromMedia.playlists.entries()) {
-      combined.set(url, seenAt);
-    }
+function getObservedPlaylistUrls(mediaId) {
+  const entry = observedMedia.get(mediaId);
+  if (!entry) {
+    return [];
   }
-
-  const fromTweet = tweetId ? observedMedia.get(tweetId) : null;
-  if (fromTweet) {
-    fromTweet.touchedAt = Date.now();
-    for (const [url, seenAt] of fromTweet.playlists.entries()) {
-      const existing = combined.get(url) || 0;
-      combined.set(url, Math.max(existing, seenAt));
-    }
-  }
-
-  return Array.from(combined.entries())
+  entry.touchedAt = Date.now();
+  return Array.from(entry.playlists.entries())
     .sort((a, b) => b[1] - a[1])
     .map((item) => item[0]);
 }

@@ -142,6 +142,16 @@
         continue;
       }
 
+      // Preserve attachment order before the stack traversal reverses it.
+      const media = node.legacy?.extended_entities?.media;
+      if (node.rest_id && Array.isArray(media)) {
+        const videos = media.filter((item) => item?.video_info?.variants?.length);
+        if (videos.length > 1 && videos.length === media.length) {
+          const urls = videos.map((item) => item.video_info.variants[0]?.url);
+          window.postMessage({ __xvd: "video_order", tweetId: node.rest_id, urls }, "*");
+        }
+      }
+
       for (const value of Object.values(node)) {
         stack.push(value);
       }
