@@ -9,6 +9,7 @@ const STATUS_RESET_MS = 1400;
 const VARIANT_CACHE_TTL_MS = 15000;
 const MAX_PLAYLIST_HINTS = 100;
 const MAX_MUTATION_SCAN_NODES = 40;
+const DEBUG_PREFIX = "[xvd]";
 const TWEET_ID_RE = /\/status\/(\d+)/i;
 const NUMERIC_MEDIA_ID_RE =
   /(?:ext_tw_video_thumb|amplify_video_thumb|ext_tw_video|amplify_video)\/(\d+)\//i;
@@ -214,6 +215,7 @@ function mountButton(player) {
 
     const context = resolveContextForPlayer(player);
     if (!context.tweetId && !context.mediaId && !context.mediaHints.length) {
+      debugMiss("missing_context", player, context);
       setButtonStatus(button, "error", "Cannot read tweet/video ID.");
       return;
     }
@@ -233,6 +235,7 @@ function mountButton(player) {
 
       if (!variants.length) {
         await warmupVideoPlayer(player);
+        refreshContextFromPlayer(context, player);
         state.fetchedAt = 0;
         variants = await getVariantsForContext(context, state, player, true);
       }
@@ -240,11 +243,13 @@ function mountButton(player) {
       // If only one variant is seen, warm up and refetch once to discover additional resolutions.
       if (variants.length === 1 && variants[0]) {
         await warmupVideoPlayer(player);
+        refreshContextFromPlayer(context, player);
         state.fetchedAt = 0;
         variants = await getVariantsForContext(context, state, player, true);
       }
 
       if (!variants.length) {
+        debugMiss("no_variants_after_retry", player, context);
         throw new Error("No variants found. Play the video briefly and try again.");
       }
 
@@ -284,6 +289,7 @@ function mountButton(player) {
 }
 
 async function getVariantsForContext(context, state, player, forceRefresh = false) {
+  refreshContextFromPlayer(context, player);
   context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
   context.playlistHints = collectPlaylistHints(context.mediaId);
   const key = `${context.tweetId}|${context.mediaId}`;
@@ -322,6 +328,7 @@ async function triggerDownload(button, context, selectedVariant, player) {
   button.classList.add("xvd-busy");
 
   try {
+    refreshContextFromPlayer(context, player);
     context.mediaHints = collectMediaHintsForPlayer(player, context.mediaId);
     context.playlistHints = collectPlaylistHints(context.mediaId);
     const response = await chrome.runtime.sendMessage({
@@ -346,11 +353,31 @@ async function triggerDownload(button, context, selectedVariant, player) {
         response && response.error ? response.error : "Download failed."
       );
     }
-  } catch (_error) {
-    setButtonStatus(button, "error", "Extension communication error.");
+  } catch (error) {
+    const message =
+      error && typeof error === "object" && "message" in error && typeof error.message === "string"
+        ? error.message
+        : String(error || "Extension communication error.");
+    console.error(DEBUG_PREFIX, "download request failed", {
+      tweetId: context.tweetId,
+      mediaId: context.mediaId,
+      selectedVariant,
+      error: message
+    });
+    setButtonStatus(button, "error", message || "Extension communication error.");
   } finally {
     button.dataset.busy = "0";
     button.classList.remove("xvd-busy");
+  }
+}
+
+function refreshContextFromPlayer(context, player) {
+  const current = resolveContextForPlayer(player);
+  if (current.tweetId) {
+    context.tweetId = current.tweetId;
+  }
+  if (current.mediaId) {
+    context.mediaId = current.mediaId;
   }
 }
 
@@ -658,6 +685,37 @@ function setButtonStatus(button, status, title) {
   }, resetDelay);
 }
 
+function debugMiss(reason, player, context, extra = {}) {
+  try {
+    const article = player.closest("article");
+    const dialog = player.closest("[role='dialog']");
+    const payload = {
+      reason,
+      tweetId: context && context.tweetId ? context.tweetId : "",
+      mediaId: context && context.mediaId ? context.mediaId : "",
+      mediaHints:
+        context && Array.isArray(context.mediaHints) ? context.mediaHints.slice(0, 5) : [],
+      playlistHints:
+        context && Array.isArray(context.playlistHints)
+          ? context.playlistHints.slice(0, 5)
+          : [],
+      location: window.location.pathname,
+      hasArticle: Boolean(article),
+      hasDialog: Boolean(dialog),
+      articleTweetId: readTweetIdFromLinks(article),
+      dialogTweetId: readTweetIdFromLinks(dialog),
+      playerTweetId: readTweetIdFromLinks(player),
+      playerMediaId: extractMediaId(player),
+      articleMediaId: extractMediaId(article),
+      dialogMediaId: extractMediaId(dialog),
+      ...extra
+    };
+    console.warn(DEBUG_PREFIX, payload);
+  } catch (_error) {
+    // Ignore logging failures.
+  }
+}
+
 function extractTweetId(player, article, dialog) {
   const fromPlayer = readTweetIdFromLinks(player);
   if (fromPlayer) {
@@ -683,19 +741,52 @@ function readTweetIdFromLinks(scope) {
     return "";
   }
 
-  const tweetIds = new Set();
+  const fromTimestamp = readTweetIdFromTimestamp(scope);
+  if (fromTimestamp) {
+    return fromTimestamp;
+  }
+
+  const counts = new Map();
+  let firstSeenId = "";
+
   for (const link of scope.querySelectorAll("a[href*='/status/']")) {
     const match = link.getAttribute("href")?.match(TWEET_ID_RE);
-    if (match) {
-      tweetIds.add(match[1]);
-      if (tweetIds.size > 1) {
-        return "";
-      }
+    if (!match) {
+      continue;
+    }
+
+    const tweetId = match[1];
+    if (!firstSeenId) {
+      firstSeenId = tweetId;
+    }
+    counts.set(tweetId, (counts.get(tweetId) || 0) + 1);
+  }
+
+  if (!counts.size) {
+    return "";
+  }
+
+  if (counts.size === 1) {
+    return firstSeenId;
+  }
+
+  let bestId = firstSeenId;
+  let bestCount = counts.get(firstSeenId) || 0;
+
+  for (const [tweetId, count] of counts.entries()) {
+    if (count > bestCount) {
+      bestId = tweetId;
+      bestCount = count;
     }
   }
 
-  const first = tweetIds.values().next();
-  return first.done ? "" : first.value;
+  return bestId;
+}
+
+function readTweetIdFromTimestamp(scope) {
+  const timestampLink = scope.querySelector("a[href*='/status/'] time")?.closest("a[href*='/status/']");
+  const match = timestampLink?.getAttribute("href")?.match(TWEET_ID_RE);
+  return match ? match[1] : "";
 }
 
 function extractMediaId(scope) {
